@@ -1,0 +1,2065 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+OpenCard Web Cloud Host Agent (compute host: opencard / opencard.duckdns.org)
+
+- Listens on 127.0.0.1:18787 (exposed to dc01 only through Nginx HTTPS:
+  https://opencard.duckdns.org/cloud-agent/ -> http://127.0.0.1:18787/)
+- All /instances* endpoints require Authorization: Bearer <AGENT_TOKEN>
+- Creates/manages Alpine containers on the dedicated Docker bridge
+  "opencard-cloud-net" (br-cloud, 172.31.250.0/24). Outbound traffic of those
+  containers is policy-routed through Cloudflare WARP (fwmark 0x1 -> table 51820);
+  host traffic is never routed through WARP.
+"""
+import hmac
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+LISTEN = os.environ.get("AGENT_LISTEN", "127.0.0.1")
+PORT = int(os.environ.get("AGENT_PORT", "18787"))
+TOKEN = os.environ.get("AGENT_TOKEN", "")
+NETWORK = os.environ.get("AGENT_NETWORK", "opencard-cloud-net")
+IMAGE = os.environ.get("AGENT_IMAGE", "opencard-alpine-ssh:latest")
+NGINX_CONF_DIR = os.environ.get("AGENT_NGINX_CONF_DIR", "/etc/nginx/conf.d")
+NGINX_CERT = os.environ.get("AGENT_NGINX_CERT", "/etc/nginx/cloud-certs/cloud-wildcard.crt")
+NGINX_KEY = os.environ.get("AGENT_NGINX_KEY", "/etc/nginx/cloud-certs/cloud-wildcard.key")
+DEFAULT_DOMAIN = os.environ.get("AGENT_DOMAIN", "cloud.opencard.uk")
+SSH_PORT_MIN, SSH_PORT_MAX = 20001, 20100
+# Loopback-only host port published by Docker for the container's port 80 (internal use).
+# Kept clear of the user-facing port-forwarding ranges.
+HTTP_PORT_MIN, HTTP_PORT_MAX = 22001, 22100
+# User-managed port forwarding: 1:1 same-port reservation (external port == container port)
+PORT_MIN, PORT_MAX = 1024, 65535
+PORTS_STATE_FILE = os.environ.get("AGENT_PORTS_STATE_FILE", "/opt/opencard-cloud-agent/ports-state.json")
+STORAGE_STATE_FILE = os.environ.get("AGENT_STORAGE_STATE_FILE", "/opt/opencard-cloud-agent/storage-state.json")
+DEFAULT_WEB_PORT = 80
+IPT_NAT_CHAIN = "OC-PORTS"
+IPT_FWD_CHAIN = "OC-PORTS-FWD"
+# Host ports that user instances may never reserve (ssh/web/db/host services + sysctl ranges).
+# Live listeners on this host are additionally blocked at request time by sync_port_rules/add_instance_port.
+RESERVED_PORTS = {
+    22, 25, 53, 67, 68, 80, 111, 443, 523, 1042, 1082, 3306, 3350, 3389,
+    5000, 8000, 8787, 8789, 9339, 9340, 9341, 9449, 11434, 12345, 18787, 20241, 33060, 51820,
+}
+RESERVED_RANGES = [(5000, 5100), (20001, 20100), (22001, 22100)]
+ID_RE = re.compile(r"^[a-z0-9]{3,32}$")
+NAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,18}[a-z0-9]$")
+DOMAIN_RE = re.compile(r"^[a-z0-9.-]+\.[a-z]{2,}$")
+
+# ---------------- Traffic / abuse monitoring ----------------
+MONITOR_INTERVAL = max(5, int(os.environ.get("AGENT_MONITOR_INTERVAL", "30")))
+STATE_FILE = os.environ.get("AGENT_STATE_FILE", "/opt/opencard-cloud-agent/traffic-state.json")
+TRAFFIC_CPU_WARN_PCT = float(os.environ.get("AGENT_TRAFFIC_CPU_WARN_PCT", "80"))
+TRAFFIC_CPU_SUSPEND_PCT = float(os.environ.get("AGENT_TRAFFIC_CPU_SUSPEND_PCT", "92"))
+TRAFFIC_CPU_WARN_STREAK = max(1, int(os.environ.get("AGENT_TRAFFIC_CPU_WARN_STREAK", "2")))
+TRAFFIC_CPU_SUSPEND_STREAK = max(1, int(os.environ.get("AGENT_TRAFFIC_CPU_SUSPEND_STREAK", "4")))
+TRAFFIC_NET_WARN_MBPS = float(os.environ.get("AGENT_TRAFFIC_NET_WARN_MBPS", "7.0"))
+TRAFFIC_NET_SUSPEND_MBPS = float(os.environ.get("AGENT_TRAFFIC_NET_SUSPEND_MBPS", "8.5"))
+TRAFFIC_NET_WARN_STREAK = max(1, int(os.environ.get("AGENT_TRAFFIC_NET_WARN_STREAK", "2")))
+TRAFFIC_NET_SUSPEND_STREAK = max(1, int(os.environ.get("AGENT_TRAFFIC_NET_SUSPEND_STREAK", "3")))
+TRAFFIC_CONN_WARN = max(1, int(os.environ.get("AGENT_TRAFFIC_CONN_WARN", "40")))
+TRAFFIC_CONN_SUSPEND = max(1, int(os.environ.get("AGENT_TRAFFIC_CONN_SUSPEND", "120")))
+TRAFFIC_CONN_WARN_STREAK = max(1, int(os.environ.get("AGENT_TRAFFIC_CONN_WARN_STREAK", "2")))
+TRAFFIC_CONN_SUSPEND_STREAK = max(1, int(os.environ.get("AGENT_TRAFFIC_CONN_SUSPEND_STREAK", "2")))
+SUSPEND_MSG = "트래픽·이용 정책 위반(악용 의심)으로 자동 중지된 인스턴스예요. 이의가 있으면 flags@opencard.uk 로 문의해 주세요."
+
+# ---------------- ubuntu-to-alpine (Ubuntu/Debian command shim for Alpine) ----------------
+# Installs github.com/opencard-memory/ubuntu-to-alpine inside an instance so apt, systemctl,
+# ufw, useradd ... can be typed as on Ubuntu/Debian. The script is served from the host's
+# bundled copy first and GitHub raw as a fallback.
+UBUNTU_TOOLS_BIN = "/usr/local/bin/ubuntu-to-alpine"
+UBUNTU_TOOLS_DIR = os.environ.get("AGENT_UBUNTU_TOOLS_DIR", "/opt/opencard-cloud-agent/ubuntu-to-alpine")
+UBUNTU_TOOLS_URL = os.environ.get("AGENT_UBUNTU_TOOLS_URL", "https://raw.githubusercontent.com/opencard-memory/ubuntu-to-alpine/main/ubuntu-to-alpine")
+UBUNTU_TOOLS_STATE_FILE = os.environ.get("AGENT_UBUNTU_TOOLS_STATE_FILE", "/opt/opencard-cloud-agent/ubuntu-tools-state.json")
+_UT_LOCK = threading.Lock()
+_UT_STATE = {}
+# Per-instance writable-layer quota (XFS pquota), e.g. {iid: 1024 or 5120}
+_STORAGE_LOCK = threading.Lock()
+_STORAGE = {}
+
+
+class InstanceSuspendedError(RuntimeError):
+    pass
+
+
+class ConflictError(Exception):
+    pass
+
+
+class PortInUseError(ConflictError):
+    """Raised when a requested host port is already occupied by another process/container."""
+    def __init__(self, port, message=None):
+        super().__init__(message or ("host port %d is already in use" % port))
+        self.port = int(port)
+
+
+_TRAFFIC_LOCK = threading.RLock()
+_TRAFFIC = {}
+_MONITOR_INFO = {"lastRun": None, "intervalSec": MONITOR_INTERVAL}
+
+
+def iso_now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _default_traffic():
+    return {
+        "status": "normal", "reason": "", "flags": [], "suspendedAt": None, "warningAt": None,
+        "updatedAt": iso_now(), "rxBytes": None, "txBytes": None, "rxMbps": 0.0, "txMbps": 0.0,
+        "connections": 0, "cpuPct": None, "cpuQuotaPct": None, "memBytes": None, "samples": 0,
+        "streaks": {"cpu": 0, "net": 0, "conn": 0}, "_ts": None,
+    }
+
+
+def traffic_ensure(iid):
+    with _TRAFFIC_LOCK:
+        e = _TRAFFIC.get(iid)
+        if not e:
+            e = _default_traffic()
+            _TRAFFIC[iid] = e
+        if not isinstance(e.get("streaks"), dict):
+            e["streaks"] = {"cpu": 0, "net": 0, "conn": 0}
+        return e
+
+
+def traffic_public(iid):
+    with _TRAFFIC_LOCK:
+        e = _TRAFFIC.get(iid)
+        if not e:
+            return None
+        return {k: e.get(k) for k in (
+            "status", "reason", "flags", "suspendedAt", "warningAt", "updatedAt",
+            "rxBytes", "txBytes", "rxMbps", "txMbps", "connections", "cpuPct",
+            "cpuQuotaPct", "memBytes", "samples")}
+
+
+def traffic_status(iid):
+    with _TRAFFIC_LOCK:
+        e = _TRAFFIC.get(iid)
+        return (e or {}).get("status") or "normal"
+
+
+def is_traffic_suspended(iid):
+    return traffic_status(iid) == "suspended"
+
+
+def load_traffic_state():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            with _TRAFFIC_LOCK:
+                for iid, e in data.items():
+                    if isinstance(e, dict) and ID_RE.match(str(iid)):
+                        d = _default_traffic()
+                        d.update(e)
+                        if not isinstance(d.get("streaks"), dict):
+                            d["streaks"] = {"cpu": 0, "net": 0, "conn": 0}
+                        d["_ts"] = None  # reset rate baseline after agent restart
+                        _TRAFFIC[str(iid)] = d
+    except FileNotFoundError:
+        pass
+    except Exception as e:  # noqa
+        sys.stderr.write("traffic state load failed: %s\n" % e)
+
+
+def save_traffic_state():
+    with _TRAFFIC_LOCK:
+        data = {}
+        for iid, e in _TRAFFIC.items():
+            data[iid] = {k: v for k, v in e.items() if not k.startswith("_")}
+    try:
+        d = os.path.dirname(STATE_FILE)
+        if d and not os.path.isdir(d):
+            os.makedirs(d, exist_ok=True)
+        tmp = STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, STATE_FILE)
+    except Exception as e:  # noqa
+        sys.stderr.write("traffic state save failed: %s\n" % e)
+
+
+def _split_hostport(v):
+    if v.startswith("["):
+        i = v.rfind("]:")
+        return (v[1:i], v[i + 2:]) if i >= 0 else (v, "")
+    i = v.rfind(":")
+    return (v[:i], v[i + 1:]) if i > 0 else (v, "")
+
+
+def container_outbound_connections(cname, pid=None):
+    """Count non-listening TCP sockets owned by the container that talk to non-loopback peers.
+
+    Covers established, half-open (SYN-SENT), closing and TIME-WAIT sockets so port scans,
+    spam and bot fan-out are visible even for short-lived connections.
+    """
+    if pid is None:
+        rc, pid, _ = sh(["docker", "inspect", "-f", "{{.State.Pid}}", cname], timeout=10)
+        if rc != 0 or not pid.isdigit() or pid == "0":
+            return None
+    rc, out, _ = sh(["nsenter", "-t", pid, "-n", "ss", "-Htn"], timeout=10)
+    if rc != 0:
+        return None
+    states = ("ESTAB", "SYN-SENT", "SYN-RECV", "FIN-WAIT-1", "FIN-WAIT-2", "CLOSE-WAIT",
+              "LAST-ACK", "TIME-WAIT", "CLOSING")
+    count = 0
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[0] not in states:
+            continue
+        laddr, lport = _split_hostport(parts[3])
+        paddr, _pport = _split_hostport(parts[4])
+        if lport in ("22", "80"):
+            continue  # inbound connection to our SSH / HTTP listeners
+        if paddr in ("127.0.0.1", "::1", "::ffff:127.0.0.1") or laddr.startswith("127.") or laddr == "::1":
+            continue
+        count += 1
+    return count
+
+
+def stop_container_for_abuse(cname):
+    rc, out, err = sh(["docker", "stop", "-t", "5", cname], timeout=45)
+    if rc != 0:
+        sys.stderr.write("[traffic] docker stop failed for %s: %s\n" % (cname, (err or out)[-200:]))
+    return rc == 0
+
+
+def clear_traffic_flag(iid):
+    cname = container_name(iid)
+    with _TRAFFIC_LOCK:
+        exists = iid in _TRAFFIC
+    if not exists and not container_exists(cname):
+        return None
+    with _TRAFFIC_LOCK:
+        e = traffic_ensure(iid)
+        e["status"] = "normal"
+        e["reason"] = ""
+        e["flags"] = []
+        e["suspendedAt"] = None
+        e["warningAt"] = None
+        e["streaks"] = {"cpu": 0, "net": 0, "conn": 0}
+        e["updatedAt"] = iso_now()
+        e["_ts"] = None
+    save_traffic_state()
+    sys.stderr.write("[traffic] CLEAR-FLAG %s\n" % iid)
+    return traffic_public(iid)
+
+
+def monitor_once():
+    rc, names_out, _ = sh(["docker", "ps", "-a", "--filter", "label=opencard.cloud.instance",
+                           "--format", '{{.Names}}\t{{.Label "opencard.cloud.instance"}}\t{{.State}}'], timeout=20)
+    containers = {}
+    if rc == 0:
+        for ln in names_out.splitlines():
+            p = ln.split("\t")
+            if len(p) >= 3 and p[1].strip():
+                containers[p[1].strip()] = {"name": p[0].strip(), "state": p[2].strip()}
+    # prune monitor state for deleted instances; make sure existing ones are tracked
+    with _TRAFFIC_LOCK:
+        for iid in list(_TRAFFIC.keys()):
+            if iid not in containers:
+                del _TRAFFIC[iid]
+        for iid in containers:
+            if iid not in _TRAFFIC:
+                _TRAFFIC[iid] = _default_traffic()
+    running = [(iid, c["name"]) for iid, c in containers.items() if c["state"] == "running"]
+    stats = {}
+    if running:
+        rc, out, _ = sh(["docker", "stats", "--no-stream", "--format",
+                         "{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.NetIO}}\t{{.PIDs}}"] + [c for _, c in running], timeout=40)
+        if rc == 0:
+            for ln in out.splitlines():
+                p = ln.split("\t")
+                if len(p) >= 5:
+                    stats[p[0].strip()] = p[1:]
+    now = time.time()
+    now_iso = iso_now()
+    for iid, cname in running:
+        try:
+            st = stats.get(cname)
+            if not st:
+                continue
+            e = traffic_ensure(iid)
+            cpu_pct = float(str(st[0]).replace("%", "").strip() or 0)
+            rcq, nano, _ = sh(["docker", "inspect", "-f", "{{.HostConfig.NanoCpus}}", cname], timeout=10)
+            try:
+                quota_cpus = float(nano) / 1e9 if (rcq == 0 and nano and nano.strip() not in ("0", "<no value>")) else 0.1
+            except ValueError:
+                quota_cpus = 0.1
+            if quota_cpus <= 0:
+                quota_cpus = 0.1
+            cpu_quota_pct = (cpu_pct / (quota_cpus * 100.0)) * 100.0
+            mu = str(st[1]).split("/")
+            mem_bytes = parse_size(mu[0]) if mu else None
+            rx, tx = parse_io(st[2])
+            prev_ts = e.get("_ts")
+            rx_mbps = tx_mbps = 0.0
+            if prev_ts and rx is not None and tx is not None and e.get("rxBytes") is not None and now > prev_ts:
+                dt = now - prev_ts
+                if 0 < dt <= max(300, MONITOR_INTERVAL * 6):
+                    rx_mbps = max(0.0, (rx - e["rxBytes"]) * 8 / dt / 1e6)
+                    tx_mbps = max(0.0, (tx - e.get("txBytes", 0)) * 8 / dt / 1e6)
+            e["_ts"] = now
+            conns = container_outbound_connections(cname)
+            if conns is None:
+                conns = int(e.get("connections") or 0)
+            e["cpuPct"] = round(cpu_pct, 3)
+            e["cpuQuotaPct"] = round(cpu_quota_pct, 1)
+            e["memBytes"] = mem_bytes
+            e["rxBytes"] = rx
+            e["txBytes"] = tx
+            e["rxMbps"] = round(rx_mbps, 3)
+            e["txMbps"] = round(tx_mbps, 3)
+            e["connections"] = conns
+            e["samples"] = int(e.get("samples") or 0) + 1
+            e["updatedAt"] = now_iso
+
+            streaks = e["streaks"]
+            net_mbps = max(rx_mbps, tx_mbps)
+            streaks["cpu"] = int(streaks.get("cpu", 0)) + 1 if cpu_quota_pct >= TRAFFIC_CPU_WARN_PCT else 0
+            streaks["net"] = int(streaks.get("net", 0)) + 1 if net_mbps >= TRAFFIC_NET_WARN_MBPS else 0
+            streaks["conn"] = int(streaks.get("conn", 0)) + 1 if conns >= TRAFFIC_CONN_WARN else 0
+
+            suspend_flags, suspend_reasons = [], []
+            warn_flags, warn_reasons = [], []
+            if cpu_quota_pct >= TRAFFIC_CPU_SUSPEND_PCT and streaks["cpu"] >= TRAFFIC_CPU_SUSPEND_STREAK:
+                suspend_flags.append("cpu_sustained")
+                suspend_reasons.append("지속적인 CPU 과부하: 할당량의 %.1f%% (기준 %.0f%%) %d회 연속 — 채굴·매크로 의심" % (cpu_quota_pct, TRAFFIC_CPU_SUSPEND_PCT, streaks["cpu"]))
+            elif streaks["cpu"] >= TRAFFIC_CPU_WARN_STREAK:
+                warn_flags.append("cpu_high")
+                warn_reasons.append("CPU 사용률 높음: 할당량의 %.1f%% %d회 연속" % (cpu_quota_pct, streaks["cpu"]))
+            if net_mbps >= TRAFFIC_NET_SUSPEND_MBPS and streaks["net"] >= TRAFFIC_NET_SUSPEND_STREAK:
+                suspend_flags.append("net_sustained")
+                suspend_reasons.append("대역폭 한계 근접 지속: %.2f Mbps %d회 연속 — 트래픽 남용·프록시 의심" % (net_mbps, streaks["net"]))
+            elif streaks["net"] >= TRAFFIC_NET_WARN_STREAK:
+                warn_flags.append("net_high")
+                warn_reasons.append("네트워크 사용량 급증: %.2f Mbps %d회 연속" % (net_mbps, streaks["net"]))
+            if conns >= TRAFFIC_CONN_SUSPEND and streaks["conn"] >= TRAFFIC_CONN_SUSPEND_STREAK:
+                suspend_flags.append("conn_burst")
+                suspend_reasons.append("아웃바운드 TCP 연결 급증: %d개 (기준 %d개) %d회 연속 — 포트스캔·스팸·봇 의심" % (conns, TRAFFIC_CONN_SUSPEND, streaks["conn"]))
+            elif streaks["conn"] >= TRAFFIC_CONN_WARN_STREAK:
+                warn_flags.append("conn_high")
+                warn_reasons.append("아웃바운드 TCP 연결 증가: %d개 %d회 연속" % (conns, streaks["conn"]))
+
+            if e.get("status") != "suspended":
+                if suspend_flags:
+                    e["status"] = "suspended"
+                    e["flags"] = suspend_flags
+                    e["reason"] = "; ".join(suspend_reasons)
+                    e["suspendedAt"] = now_iso
+                    e["warningAt"] = e.get("warningAt") or now_iso
+                    sys.stderr.write("[traffic] SUSPEND %s (%s): %s\n" % (iid, cname, e["reason"]))
+                    stop_container_for_abuse(cname)
+                elif warn_flags:
+                    if e.get("status") != "warning":
+                        e["warningAt"] = now_iso
+                        sys.stderr.write("[traffic] WARNING %s (%s): %s\n" % (iid, cname, "; ".join(warn_reasons)))
+                    e["status"] = "warning"
+                    e["flags"] = warn_flags
+                    e["reason"] = "; ".join(warn_reasons)
+                else:
+                    if e.get("status") == "warning":
+                        sys.stderr.write("[traffic] RECOVERED %s\n" % iid)
+                    e["status"] = "normal"
+                    e["flags"] = []
+                    e["reason"] = ""
+                    e["warningAt"] = None
+        except Exception as ex:  # noqa
+            sys.stderr.write("[traffic] monitor error for %s: %s\n" % (iid, ex))
+            traceback.print_exc()
+    # keep suspended containers stopped even if something tried to start them
+    for iid, c in containers.items():
+        if c["state"] == "running" and is_traffic_suspended(iid):
+            stop_container_for_abuse(c["name"])
+    # prune stored port rules of containers removed outside the agent, then reconcile iptables
+    try:
+        with _PORTS_LOCK:
+            stale = [i for i in list(_PORTS.keys()) if i not in containers]
+        if stale:
+            with _PORTS_LOCK:
+                for i in stale:
+                    if not container_exists(container_name(i)):
+                        _PORTS.pop(i, None)
+                        _WEB_PORTS.pop(i, None)
+            save_ports_state()
+        sync_port_rules()
+    except Exception as ex:  # noqa
+        sys.stderr.write("[ports] monitor sync error: %s\n" % ex)
+    # Re-apply per-container state that does not survive a host reboot: Docker's
+    # --restart unless-stopped brings containers back with a fresh veth (tc lost) and
+    # possibly a different bridge IP (nginx upstream must follow it).
+    try:
+        ensure_tc_running()
+    except Exception as ex:  # noqa
+        sys.stderr.write("[tc] monitor ensure error: %s\n" % ex)
+    try:
+        ensure_nginx_running()
+    except Exception as ex:  # noqa
+        sys.stderr.write("[nginx] monitor resync error: %s\n" % ex)
+    _MONITOR_INFO["lastRun"] = now_iso
+    save_traffic_state()
+
+
+def monitor_loop():
+    sys.stderr.write("[traffic] monitor started (interval=%ds, thresholds cpu>%s%%/%s x%s suspend, net>%s Mbps x%s suspend, conn>%s x%s suspend)\n" % (
+        MONITOR_INTERVAL, TRAFFIC_CPU_WARN_PCT, TRAFFIC_CPU_SUSPEND_PCT, TRAFFIC_CPU_SUSPEND_STREAK,
+        TRAFFIC_NET_SUSPEND_MBPS, TRAFFIC_NET_SUSPEND_STREAK, TRAFFIC_CONN_SUSPEND, TRAFFIC_CONN_SUSPEND_STREAK))
+    while True:
+        try:
+            monitor_once()
+        except Exception:  # noqa
+            traceback.print_exc()
+        time.sleep(MONITOR_INTERVAL)
+
+
+def sh(cmd, input_text=None, timeout=60):
+    """Run a command (list or str). Returns (rc, stdout, stderr)."""
+    if isinstance(cmd, str):
+        cmd = ["/bin/sh", "-c", cmd]
+    try:
+        p = subprocess.run(cmd, input=input_text, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout or "").strip(), (p.stderr or "").strip()
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout"
+    except Exception as e:  # noqa
+        return 127, "", str(e)
+
+
+def parse_size(val):
+    if val is None:
+        return None
+    m = re.match(r"\s*([0-9.]+)\s*([a-zA-Z]*)", str(val))
+    if not m:
+        return None
+    try:
+        num = float(m.group(1))
+    except ValueError:
+        return None
+    unit = m.group(2).lower()
+    mult = {
+        "": 1, "b": 1, "kb": 1000, "kib": 1024, "mb": 1000 ** 2, "mib": 1024 ** 2,
+        "gb": 1000 ** 3, "gib": 1024 ** 3, "tb": 1000 ** 4, "tib": 1024 ** 4,
+    }.get(unit)
+    if mult is None:
+        return None
+    return int(num * mult)
+
+
+def parse_io(val):
+    """Docker NetIO format '1.2kB / 3.4kB' -> (rx, tx)."""
+    if not val or "/" not in str(val):
+        return None, None
+    a, b = str(val).split("/", 1)
+    return parse_size(a), parse_size(b)
+
+
+def container_name(iid):
+    return "oc-" + iid
+
+
+def container_exists(cname):
+    rc, out, _ = sh(["docker", "inspect", "-f", "{{.Id}}", cname])
+    return rc == 0 and bool(out)
+
+
+def ensure_network():
+    rc, _, _ = sh(["docker", "network", "inspect", NETWORK])
+    if rc == 0:
+        return
+    rc, out, err = sh([
+        "docker", "network", "create", "--driver", "bridge",
+        "--subnet", "172.31.250.0/24", "--gateway", "172.31.250.1",
+        "--opt", "com.docker.network.bridge.name=br-cloud",
+        NETWORK,
+    ])
+    if rc != 0:
+        raise RuntimeError("docker network create failed: " + err)
+
+
+def write_nginx_conf(iid, name, upstream_ip, web_port, domain, custom_domains=None):
+    """Write the instance reverse proxy. Traffic is sent straight to the container's
+    bridge IP on the user's chosen web port (default 80), so the public
+    https://{name}.cloud.opencard.uk address never exposes an internal port."""
+    custom = []
+    for d in (custom_domains or []):
+        d = str(d).strip().lower()
+        if d and DOMAIN_RE.match(d) and len(d) <= 253 and re.match(r"^[a-z0-9.-]+$", d):
+            if d not in custom:
+                custom.append(d)
+    names = " ".join([name + "." + domain] + custom)
+    upstream = f"http://{upstream_ip}:{int(web_port)}"
+    conf = f"""# managed by opencard-cloud-agent — instance {iid}
+server {{
+    listen 80;
+    listen [::]:80;
+    server_name {names};
+    location / {{
+        proxy_pass {upstream};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+        proxy_send_timeout 60s;
+        client_max_body_size 16m;
+    }}
+}}
+server {{
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name {names};
+    ssl_certificate {NGINX_CERT};
+    ssl_certificate_key {NGINX_KEY};
+    location / {{
+        proxy_pass {upstream};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+        proxy_send_timeout 60s;
+        client_max_body_size 16m;
+    }}
+}}
+"""
+    path = os.path.join(NGINX_CONF_DIR, f"cloud-{iid}.conf")
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(conf)
+    os.replace(tmp, path)
+    return nginx_reload()
+
+
+def container_meta(cname):
+    """Return labels-based metadata for an existing container."""
+    rc, out, _ = sh(["docker", "inspect", cname])
+    if rc != 0:
+        return None
+    try:
+        ins = json.loads(out)[0]
+    except Exception:
+        return None
+    labels = (ins.get("Config") or {}).get("Labels") or {}
+    return {
+        "id": labels.get("opencard.cloud.instance") or "",
+        "name": labels.get("opencard.cloud.name") or "",
+        "domain": labels.get("opencard.cloud.domain") or DEFAULT_DOMAIN,
+        "httpPort": int(labels.get("opencard.cloud.http_port") or 0),
+        "running": bool((ins.get("State") or {}).get("Running")),
+    }
+
+
+def set_custom_domains(iid, domains):
+    cname = container_name(iid)
+    meta = container_meta(cname)
+    if meta is None:
+        return None
+    if not meta["name"]:
+        raise RuntimeError("container metadata missing")
+    ip = container_ip(iid)
+    if not ip:
+        raise RuntimeError("container network address not found")
+    ok, err = write_nginx_conf(iid, meta["name"], ip, web_port_for(iid), meta["domain"], domains)
+    if not ok:
+        raise RuntimeError("nginx config test failed: " + err[-200:])
+    return {"ok": True, "domains": domains or [], "webPort": web_port_for(iid)}
+
+
+def remove_nginx_conf(iid):
+    path = os.path.join(NGINX_CONF_DIR, f"cloud-{iid}.conf")
+    try:
+        if os.path.exists(path):
+            os.remove(path)
+            nginx_reload()
+    except OSError:
+        pass
+
+
+def nginx_reload():
+    rc, _, err = sh(["nginx", "-t"])
+    if rc != 0:
+        return False, err
+    sh(["nginx", "-s", "reload"])
+    time.sleep(0.4)  # let the reload take effect before reporting success
+    return True, ""
+
+
+# ---------------- Container IP / user port forwarding (TCP/UDP) ----------------
+_PORTS_LOCK = threading.RLock()
+_PORTS = {}        # iid -> [ {portId, extPort, protocol, internalPort, label, createdAt} ]
+_WEB_PORTS = {}    # iid -> int (container port served behind https://{name}.cloud.opencard.uk)
+_PORTS_SIG = None
+
+
+def container_ip(iid):
+    """Current bridge IP (172.31.250.x) of the instance container, or None."""
+    rc, out, _ = sh(["docker", "inspect", "-f",
+                     '{{with index .NetworkSettings.Networks "' + NETWORK + '"}}{{.IPAddress}}{{end}}',
+                     container_name(iid)], timeout=10)
+    ip = (out or "").strip()
+    if rc == 0 and re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip):
+        return ip
+    return None
+
+
+def container_is_running(iid):
+    rc, out, _ = sh(["docker", "inspect", "-f", "{{.State.Running}}", container_name(iid)], timeout=10)
+    return rc == 0 and (out or "").strip() == "true"
+
+
+def web_port_for(iid):
+    with _PORTS_LOCK:
+        try:
+            p = int(_WEB_PORTS.get(iid, DEFAULT_WEB_PORT))
+        except (TypeError, ValueError):
+            p = DEFAULT_WEB_PORT
+    return p if 1 <= p <= 65535 else DEFAULT_WEB_PORT
+
+
+def port_rules_for(iid):
+    with _PORTS_LOCK:
+        return [dict(r) for r in _PORTS.get(iid, [])]
+
+
+def _proto_set(protocol):
+    return {"tcp", "udp"} if protocol == "both" else {str(protocol)}
+
+
+def is_reserved_port(port):
+    if port < PORT_MIN or port > PORT_MAX:
+        return True
+    if port in RESERVED_PORTS:
+        return True
+    for a, b in RESERVED_RANGES:
+        if a <= port <= b:
+            return True
+    return False
+
+
+def host_listening_ports():
+    """Return (tcp_ports, udp_ports) currently listening on this host."""
+    tcp, udp = set(), set()
+    for proto, flag in (("tcp", "-Hltn"), ("udp", "-Hlun")):
+        rc, out, _ = sh(["ss", flag], timeout=10)
+        if rc != 0:
+            continue
+        target = tcp if proto == "tcp" else udp
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            p = parts[3].rsplit(":", 1)[-1]
+            if p.isdigit():
+                target.add(int(p))
+    return tcp, udp
+
+
+def port_bindable_tcp(port):
+    """Return True when the TCP port can actually be bound right now (socket bind probe)."""
+    for fam, addr in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+        s = None
+        try:
+            s = socket.socket(fam, socket.SOCK_STREAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if fam == socket.AF_INET6:
+                try:
+                    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                except OSError:
+                    pass
+            s.bind((addr, port))
+        except OSError:
+            return False
+        finally:
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+    return True
+
+
+def host_busy_ports():
+    """TCP ports occupied on this host: ss listeners + Docker published ports."""
+    tcp, _ = host_listening_ports()
+    busy = set(tcp)
+    rc, out, _ = sh(["docker", "ps", "-a", "--format", "{{.Ports}}"], timeout=10)
+    if rc == 0 and out:
+        for m in re.finditer(r":(\d+)->", out):
+            busy.add(int(m.group(1)))
+    return busy
+
+
+def load_storage_state():
+    global _STORAGE
+    try:
+        with open(STORAGE_STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            clean = {}
+            for k, v in data.items():
+                if isinstance(k, str) and ID_RE.match(k):
+                    try:
+                        n = int(v)
+                        if 1024 <= n <= 10240:
+                            clean[k] = n
+                    except (TypeError, ValueError):
+                        pass
+            with _STORAGE_LOCK:
+                _STORAGE = clean
+    except FileNotFoundError:
+        pass
+    except Exception as e:  # noqa
+        sys.stderr.write("storage state load failed: %s\n" % e)
+
+
+def save_storage_state():
+    try:
+        with _STORAGE_LOCK:
+            data = {k: int(v) for k, v in _STORAGE.items()}
+        d = os.path.dirname(STORAGE_STATE_FILE)
+        if d and not os.path.isdir(d):
+            os.makedirs(d, exist_ok=True)
+        tmp = STORAGE_STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, STORAGE_STATE_FILE)
+    except Exception as e:  # noqa
+        sys.stderr.write("storage state save failed: %s\n" % e)
+
+
+def load_ports_state():
+    try:
+        with open(PORTS_STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return
+    except Exception as e:  # noqa
+        sys.stderr.write("ports state load failed: %s\n" % e)
+        return
+    if not isinstance(data, dict):
+        return
+    with _PORTS_LOCK:
+        for iid, rules in (data.get("ports") or {}).items():
+            if not isinstance(iid, str) or not ID_RE.match(iid) or not isinstance(rules, list):
+                continue
+            clean = []
+            for r in rules:
+                if not isinstance(r, dict):
+                    continue
+                try:
+                    proto = str(r.get("protocol") or "").lower()
+                    port = int(r.get("port"))
+                except (TypeError, ValueError):
+                    continue
+                pid = str(r.get("portId") or "")
+                if proto not in ("tcp", "udp", "both") or not re.match(r"^[a-z0-9]{3,32}$", pid):
+                    continue
+                if not (PORT_MIN <= port <= PORT_MAX):
+                    continue
+                clean.append({"portId": pid, "port": port, "protocol": proto,
+                              "label": str(r.get("label") or "")[:40], "createdAt": r.get("createdAt") or iso_now()})
+            _PORTS[iid] = clean
+        for iid, wp in (data.get("webPorts") or {}).items():
+            if isinstance(iid, str) and ID_RE.match(iid):
+                try:
+                    wp = int(wp)
+                except (TypeError, ValueError):
+                    continue
+                if 1 <= wp <= 65535:
+                    _WEB_PORTS[iid] = wp
+
+
+def save_ports_state():
+    with _PORTS_LOCK:
+        data = {"ports": {k: [dict(r) for r in v] for k, v in _PORTS.items() if v},
+                "webPorts": {k: int(v) for k, v in _WEB_PORTS.items()}}
+    try:
+        d = os.path.dirname(PORTS_STATE_FILE)
+        if d and not os.path.isdir(d):
+            os.makedirs(d, exist_ok=True)
+        tmp = PORTS_STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, PORTS_STATE_FILE)
+    except Exception as e:  # noqa
+        sys.stderr.write("ports state save failed: %s\n" % e)
+
+
+def _desired_iptables_rules():
+    """Build (nat_rules, fwd_rules) for every stored rule whose container is running."""
+    nat_rules, fwd_rules = [], []
+    with _PORTS_LOCK:
+        snapshot = [(iid, [dict(r) for r in rules]) for iid, rules in _PORTS.items() if rules]
+    for iid, rules in snapshot:
+        if not container_is_running(iid):
+            continue
+        ip = container_ip(iid)
+        if not ip:
+            continue
+        for r in rules:
+            port = int(r["port"])
+            for pr in sorted(_proto_set(r["protocol"])):
+                comment = "occloud:%s:%s:%s" % (iid, r["portId"], pr)
+                nat_rules.append(["-p", pr, "-m", pr, "--dport", str(port),
+                                  "-m", "comment", "--comment", comment,
+                                  "-j", "DNAT", "--to-destination", "%s:%d" % (ip, port)])
+                fwd_rules.append(["-d", ip + "/32", "-p", pr, "-m", pr, "--dport", str(port),
+                                  "-m", "comment", "--comment", comment, "-j", "ACCEPT"])
+    return nat_rules, fwd_rules
+
+
+def _iptables_chain_exists(table, chain):
+    rc, _, _ = sh(["iptables", "-t", table, "-S", chain], timeout=10)
+    return rc == 0
+
+
+def _iptables_ensure_jump(table, hook, chain):
+    rc, _, _ = sh(["iptables", "-t", table, "-C", hook, "-j", chain], timeout=10)
+    if rc != 0:
+        sh(["iptables", "-t", table, "-I", hook, "1", "-j", chain], timeout=10)
+
+
+def _iptables_jump_present(table, hook, chain):
+    if not _iptables_chain_exists(table, chain):
+        return False
+    rc, _, _ = sh(["iptables", "-t", table, "-C", hook, "-j", chain], timeout=10)
+    return rc == 0
+
+
+def _fwd_hook_chain():
+    # Docker's DOCKER-USER chain is evaluated first in FORWARD (before Docker's own DROP rules).
+    return "DOCKER-USER" if _iptables_chain_exists("filter", "DOCKER-USER") else "FORWARD"
+
+
+def sync_port_rules(force=False):
+    """Reconcile the kernel DNAT/FORWARD rules with the stored port rules.
+
+    Uses two dedicated chains so flushing/rebuilding never touches other firewall rules:
+      nat    OC-PORTS      (jumped from PREROUTING): external port -> container ip:internalPort
+      filter OC-PORTS-FWD  (jumped from DOCKER-USER): allow new connections to the container port
+    Only running containers get rules; a stopped container keeps its allocated ports and
+    gets the rules back automatically on start / restart / agent boot.
+    """
+    global _PORTS_SIG
+    nat_rules, fwd_rules = _desired_iptables_rules()
+    hook = _fwd_hook_chain()
+    sig = json.dumps([hook, nat_rules, fwd_rules], sort_keys=True)
+    if not force and sig == _PORTS_SIG:
+        if _iptables_jump_present("nat", "PREROUTING", IPT_NAT_CHAIN) and _iptables_jump_present("filter", hook, IPT_FWD_CHAIN):
+            return {"applied": len(nat_rules), "errors": [], "changed": False}
+    # ensure chains + jumps exist
+    _iptables_chain_exists("nat", IPT_NAT_CHAIN) or sh(["iptables", "-t", "nat", "-N", IPT_NAT_CHAIN], timeout=10)
+    _iptables_chain_exists("filter", IPT_FWD_CHAIN) or sh(["iptables", "-N", IPT_FWD_CHAIN], timeout=10)
+    _iptables_ensure_jump("nat", "PREROUTING", IPT_NAT_CHAIN)
+    _iptables_ensure_jump("filter", hook, IPT_FWD_CHAIN)
+    errors = []
+    rc, out, err = sh(["iptables", "-t", "nat", "-F", IPT_NAT_CHAIN], timeout=10)
+    if rc != 0:
+        errors.append("flush nat: " + (err or out)[-120:])
+    rc, out, err = sh(["iptables", "-F", IPT_FWD_CHAIN], timeout=10)
+    if rc != 0:
+        errors.append("flush fwd: " + (err or out)[-120:])
+    for r in nat_rules:
+        rc, out, err = sh(["iptables", "-t", "nat", "-A", IPT_NAT_CHAIN] + r, timeout=10)
+        if rc != 0:
+            errors.append((err or out)[-160:])
+    for r in fwd_rules:
+        rc, out, err = sh(["iptables", "-A", IPT_FWD_CHAIN] + r, timeout=10)
+        if rc != 0:
+            errors.append((err or out)[-160:])
+    _PORTS_SIG = sig if not errors else None
+    if errors:
+        sys.stderr.write("[ports] iptables sync errors: %s\n" % "; ".join(errors)[:600])
+    return {"applied": len(nat_rules), "errors": errors, "changed": True}
+
+
+def add_instance_port(iid, body):
+    cname = container_name(iid)
+    if not container_exists(cname):
+        return None
+    port_id = str(body.get("portId") or "").strip()
+    if not re.match(r"^[a-z0-9]{3,32}$", port_id):
+        raise ValueError("invalid portId")
+    protocol = str(body.get("protocol") or "").strip().lower()
+    if protocol not in ("tcp", "udp", "both"):
+        raise ValueError("invalid protocol")
+    try:
+        port = int(body.get("port"))
+    except (TypeError, ValueError):
+        raise ValueError("invalid port")
+    if not (PORT_MIN <= port <= PORT_MAX):
+        raise ValueError("port must be between 1024 and 65535")
+    label = str(body.get("label") or "").strip()
+    if len(label) > 60:
+        raise ValueError("label too long")
+    if is_reserved_port(port):
+        raise ConflictError("port %d is a reserved host port" % port)
+    protos = _proto_set(protocol)
+    tcp_live, udp_live = host_listening_ports()
+    if ("tcp" in protos and port in tcp_live) or ("udp" in protos and port in udp_live):
+        raise ConflictError("port %d is already in use on the host" % port)
+    with _PORTS_LOCK:
+        for other_iid, rules in _PORTS.items():
+            for r in rules:
+                if r.get("portId") == port_id:
+                    raise ConflictError("port rule already exists")
+                if int(r.get("port")) == port and (_proto_set(r.get("protocol")) & protos):
+                    raise ConflictError("port %d is already reserved by another rule" % port)
+        rule = {"portId": port_id, "port": port, "protocol": protocol,
+                "label": label, "createdAt": iso_now()}
+        _PORTS.setdefault(iid, []).append(rule)
+    res = sync_port_rules(force=True)
+    if res.get("errors"):
+        with _PORTS_LOCK:
+            _PORTS[iid] = [r for r in _PORTS.get(iid, []) if r.get("portId") != port_id]
+        sync_port_rules(force=True)
+        save_ports_state()
+        raise RuntimeError("iptables apply failed: " + "; ".join(res["errors"])[:200])
+    save_ports_state()
+    sys.stderr.write("[ports] ADD %s %s port=%d proto=%s\n" % (iid, port_id, port, protocol))
+    return {"port": rule, "ports": port_rules_for(iid), "webPort": web_port_for(iid), "running": container_is_running(iid)}
+
+
+def remove_instance_port(iid, port_id):
+    removed = False
+    with _PORTS_LOCK:
+        rules = _PORTS.get(iid, [])
+        nxt = [r for r in rules if r.get("portId") != port_id]
+        if len(nxt) != len(rules):
+            removed = True
+            if nxt:
+                _PORTS[iid] = nxt
+            else:
+                _PORTS.pop(iid, None)
+    sync_port_rules(force=True)
+    save_ports_state()
+    if removed:
+        sys.stderr.write("[ports] DEL %s %s\n" % (iid, port_id))
+    return {"removed": removed, "ports": port_rules_for(iid), "webPort": web_port_for(iid)}
+
+
+def _read_custom_domains_from_conf(iid):
+    path = os.path.join(NGINX_CONF_DIR, f"cloud-{iid}.conf")
+    try:
+        txt = open(path, "r", encoding="utf-8").read()
+    except OSError:
+        return []
+    m = re.search(r"^\s*server_name\s+([^;]+);", txt, re.M)
+    if not m:
+        return []
+    names = m.group(1).split()
+    return names[1:] if len(names) > 1 else []
+
+
+def set_instance_web_port(iid, web_port):
+    cname = container_name(iid)
+    meta = container_meta(cname)
+    if meta is None:
+        return None
+    try:
+        wp = int(web_port)
+    except (TypeError, ValueError):
+        raise ValueError("invalid webPort")
+    if not (1 <= wp <= 65535):
+        raise ValueError("webPort out of range")
+    ip = container_ip(iid)
+    if not ip:
+        raise RuntimeError("container network address not found")
+    if not meta["name"]:
+        raise RuntimeError("container metadata missing")
+    path = os.path.join(NGINX_CONF_DIR, f"cloud-{iid}.conf")
+    old = None
+    try:
+        old = open(path, "r", encoding="utf-8").read()
+    except OSError:
+        pass
+    domains = _read_custom_domains_from_conf(iid)
+    ok, err = write_nginx_conf(iid, meta["name"], ip, wp, meta["domain"], domains)
+    if not ok:
+        if old is not None:
+            try:
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(old)
+                nginx_reload()
+            except OSError:
+                pass
+        raise RuntimeError("nginx config test failed: " + err[-200:])
+    with _PORTS_LOCK:
+        _WEB_PORTS[iid] = wp
+    save_ports_state()
+    sys.stderr.write("[ports] WEBPORT %s -> %d (%s)\n" % (iid, wp, ip))
+    return {"ok": True, "webPort": wp, "upstream": "%s:%d" % (ip, wp)}
+
+
+def host_veth_for(cname):
+    """Find host veth interface name of the container's eth0."""
+    rc, pid, _ = sh(["docker", "inspect", "-f", "{{.State.Pid}}", cname])
+    if rc != 0 or not pid.isdigit() or pid == "0":
+        return None
+    rc, out, _ = sh(["nsenter", "-t", pid, "-n", "ip", "-o", "link", "show", "eth0"])
+    m = re.search(r"eth0@if(\d+)", out)
+    if not m:
+        return None
+    idx = m.group(1)
+    rc, out, _ = sh(["ip", "-o", "link"])
+    for line in out.splitlines():
+        # "12: veth1a2b3c@if11: <BROADCAST..."
+        if line.startswith(idx + ":"):
+            m2 = re.match(r"(\d+):\s+([^:@\s]+)", line)
+            if m2:
+                return m2.group(2)
+    return None
+
+
+def apply_tc(cname, rate_mbps=10):
+    """Apply a 10Mbps egress+ingress limit to the container veth (tc, best effort)."""
+    veth = host_veth_for(cname)
+    if not veth:
+        return {"applied": False, "error": "veth not found"}
+    rate = f"{int(rate_mbps)}mbit"
+    cmds = [
+        ["tc", "qdisc", "replace", "dev", veth, "root", "handle", "1:", "htb", "default", "1"],
+        ["tc", "class", "replace", "dev", veth, "parent", "1:", "classid", "1:1", "htb", "rate", rate, "ceil", rate],
+        ["tc", "qdisc", "replace", "dev", veth, "parent", "1:1", "handle", "10:", "fq_codel"],
+        ["tc", "qdisc", "replace", "dev", veth, "handle", "ffff:", "ingress"],
+        ["tc", "filter", "replace", "dev", veth, "parent", "ffff:", "protocol", "ip", "u32",
+         "match", "u32", "0", "0", "police", "rate", rate, "burst", "64k", "drop", "flowid", ":1"],
+    ]
+    errors = []
+    for c in cmds:
+        rc, _, err = sh(c)
+        if rc != 0:
+            errors.append(err or ("rc=%d" % rc))
+    return {"applied": not errors, "veth": veth, "errors": errors}
+
+
+def tc_is_applied(cname):
+    """True when the container's current host veth still carries the tc rules from apply_tc()."""
+    veth = host_veth_for(cname)
+    if not veth:
+        return None
+    rc, out, _ = sh(["tc", "qdisc", "show", "dev", veth], timeout=10)
+    if rc != 0:
+        return None
+    return bool(re.search(r"qdisc htb 1:", out) and re.search(r"qdisc fq_codel 10:", out)
+                and re.search(r"qdisc ingress ffff:", out))
+
+
+def ensure_tc_running():
+    """Re-apply the bandwidth tc limit to running instances whose veth lost its qdiscs.
+
+    Containers auto-started by Docker (--restart unless-stopped) after a host reboot get a
+    brand-new veth pair, so tc rules set at create/start time are gone until this runs.
+    """
+    rc, out, _ = sh(["docker", "ps", "--filter", "label=opencard.cloud.instance",
+                     "--format", '{{.Names}}\t{{.Label "opencard.cloud.instance"}}'], timeout=20)
+    if rc != 0:
+        return
+    for ln in out.splitlines():
+        p = ln.split("\t")
+        if len(p) < 2 or not p[0].strip():
+            continue
+        cname, iid = p[0].strip(), p[1].strip()
+        try:
+            if tc_is_applied(cname):
+                continue
+            res = apply_tc(cname, bandwidth_from_labels(cname))
+            sys.stderr.write("[tc] re-applied %s (%s): %s\n" % (cname, iid, json.dumps(res, ensure_ascii=False)))
+        except Exception as ex:  # noqa
+            sys.stderr.write("[tc] ensure error for %s: %s\n" % (cname, ex))
+
+
+def ensure_nginx_running():
+    """Keep the nginx upstream IP in sync with running instances after a Docker restart."""
+    rc, out, _ = sh(["docker", "ps", "--filter", "label=opencard.cloud.instance",
+                     "--format", '{{.Names}}\t{{.Label "opencard.cloud.instance"}}'], timeout=20)
+    if rc != 0:
+        return
+    for ln in out.splitlines():
+        p = ln.split("\t")
+        if len(p) < 2 or not p[0].strip():
+            continue
+        cname, iid = p[0].strip(), p[1].strip()
+        try:
+            meta = container_meta(cname)
+            if not meta or not meta.get("name") or not meta.get("running"):
+                continue
+            ip = container_ip(iid)
+            if not ip:
+                continue
+            wp = web_port_for(iid)
+            want = "proxy_pass http://%s:%d;" % (ip, wp)
+            path = os.path.join(NGINX_CONF_DIR, f"cloud-{iid}.conf")
+            try:
+                cur = open(path, "r", encoding="utf-8").read()
+            except OSError:
+                cur = ""
+            if want in cur:
+                continue
+            domains = _read_custom_domains_from_conf(iid)
+            ok, err = write_nginx_conf(iid, meta["name"], ip, wp, meta["domain"], domains)
+            sys.stderr.write("[nginx] resynced %s upstream -> %s:%d ok=%s %s\n" % (iid, ip, wp, ok, err))
+        except Exception as ex:  # noqa
+            sys.stderr.write("[nginx] resync error for %s: %s\n" % (iid, ex))
+
+
+def load_ubuntu_tools_state():
+    global _UT_STATE
+    try:
+        with open(UBUNTU_TOOLS_STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            _UT_STATE = data
+    except Exception:
+        _UT_STATE = {}
+
+
+def save_ubuntu_tools_state():
+    try:
+        with _UT_LOCK:
+            data = json.dumps(_UT_STATE)
+        tmp = UBUNTU_TOOLS_STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(data)
+        os.replace(tmp, UBUNTU_TOOLS_STATE_FILE)
+    except Exception as e:  # noqa
+        sys.stderr.write("[ubuntu-tools] state save failed: %s\n" % e)
+
+
+def _ubuntu_tools_probe(cname):
+    """True/False when the container is running; None when it cannot be inspected now."""
+    rc, out, _ = sh(["docker", "inspect", "-f", "{{.State.Running}}", cname], timeout=10)
+    if rc != 0 or out.strip() != "true":
+        return None
+    rc, _, _ = sh(["docker", "exec", cname, "sh", "-c",
+                   "test -x /usr/local/bin/ubuntu-to-alpine && test -e /usr/bin/apt && test -e /usr/bin/systemctl"], timeout=10)
+    return rc == 0
+
+
+def ubuntu_tools_installed(iid, cname):
+    """Check the live container when running, otherwise fall back to the cached state."""
+    v = _ubuntu_tools_probe(cname)
+    if v is None:
+        with _UT_LOCK:
+            return bool(_UT_STATE.get(iid))
+    with _UT_LOCK:
+        changed = bool(_UT_STATE.get(iid)) != v
+        if changed:
+            if v:
+                _UT_STATE[iid] = True
+            else:
+                _UT_STATE.pop(iid, None)
+    if changed:
+        save_ubuntu_tools_state()
+    return v
+
+
+def _ubuntu_tools_read_script():
+    """Return (script_text, source). Local bundled file first, then GitHub raw."""
+    local = os.path.join(UBUNTU_TOOLS_DIR, "ubuntu-to-alpine")
+    if os.path.isfile(local):
+        with open(local, "r", encoding="utf-8") as f:
+            txt = f.read()
+        if txt and "ubuntu-to-alpine" in txt:
+            return txt, "local"
+    import urllib.request
+    req = urllib.request.Request(UBUNTU_TOOLS_URL, headers={"User-Agent": "opencard-cloud-agent"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        txt = r.read().decode("utf-8")
+    if not txt or "ubuntu-to-alpine" not in txt:
+        raise RuntimeError("ubuntu-to-alpine script is empty")
+    return txt, "github"
+
+
+def install_ubuntu_tools(iid):
+    """Install ubuntu-to-alpine inside a running instance (docker exec --install)."""
+    cname = container_name(iid)
+    meta = container_meta(cname)
+    if meta is None:
+        return None
+    if not meta["running"]:
+        raise RuntimeError("instance is not running")
+    script, src = _ubuntu_tools_read_script()
+    if not script or len(script) < 100:
+        raise RuntimeError("ubuntu-to-alpine script is unavailable")
+    cmd = ("set -e; mkdir -p /usr/local/bin; cat > /usr/local/bin/ubuntu-to-alpine; "
+           "chmod 755 /usr/local/bin/ubuntu-to-alpine; /usr/local/bin/ubuntu-to-alpine --install")
+    rc, out, err = sh(["docker", "exec", "-i", cname, "sh", "-c", cmd], input_text=script, timeout=60)
+    if rc != 0:
+        raise RuntimeError("ubuntu-to-alpine install failed: " + (err or out)[-300:])
+    with _UT_LOCK:
+        _UT_STATE[iid] = True
+    save_ubuntu_tools_state()
+    st = docker_status(cname)
+    st["ubuntuToolsInstalled"] = True
+    st["ubuntuToolsSource"] = src
+    return st
+
+
+def uninstall_ubuntu_tools(iid):
+    """Remove ubuntu-to-alpine (and its /usr/bin links) from a running instance."""
+    cname = container_name(iid)
+    meta = container_meta(cname)
+    if meta is None:
+        return None
+    if not meta["running"]:
+        raise RuntimeError("instance is not running")
+    # Prefer the tool's own uninstaller; fall back to removing the files it created.
+    cmd = ("if [ -x /usr/local/bin/ubuntu-to-alpine ]; then /usr/local/bin/ubuntu-to-alpine --uninstall; rc=$?; "
+           "[ -x /usr/local/bin/ubuntu-to-alpine ] && rm -f /usr/local/bin/ubuntu-to-alpine; exit $rc; fi; exit 0")
+    rc, out, err = sh(["docker", "exec", cname, "sh", "-c", cmd], timeout=60)
+    if rc != 0:
+        raise RuntimeError("ubuntu-to-alpine uninstall failed: " + (err or out)[-300:])
+    # Clean up any leftover links that still point at the removed tool.
+    sh(["docker", "exec", cname, "sh", "-c",
+        "for n in apt apt-get apt-cache apt-mark aptitude dpkg dpkg-query add-apt-repository apt-key ufw systemctl service useradd deluser addgroup delgroup update-alternatives lsb_release update-grub update-grub2 update-rc.d invoke-rc.d netplan; do "
+        "[ -L /usr/bin/$n ] && [ \"$(readlink /usr/bin/$n)\" = /usr/local/bin/ubuntu-to-alpine ] && rm -f /usr/bin/$n; done; exit 0"], timeout=30)
+    with _UT_LOCK:
+        _UT_STATE.pop(iid, None)
+    save_ubuntu_tools_state()
+    st = docker_status(cname)
+    st["ubuntuToolsInstalled"] = False
+    return st
+
+
+def docker_status(cname):
+    """Inspect a container and return a compact status dict (without secrets)."""
+    rc, out, _ = sh(["docker", "inspect", cname])
+    if rc != 0:
+        return {"exists": False, "status": "missing"}
+    try:
+        arr = json.loads(out)
+        ins = arr[0] if arr else {}
+    except Exception:
+        return {"exists": False, "status": "missing"}
+    st = ins.get("State") or {}
+    cfg = ins.get("Config") or {}
+    labels = cfg.get("Labels") or {}
+    status = st.get("Status") or "unknown"
+    started_at = st.get("StartedAt") or ""
+    res = {
+        "exists": True,
+        "container": cname,
+        "id": labels.get("opencard.cloud.instance") or "",
+        "name": labels.get("opencard.cloud.name") or "",
+        "status": status,
+        "running": bool(st.get("Running")),
+        "restartCount": int(ins.get("RestartCount") or 0),
+        "startedAt": started_at,
+        "sshPort": int(labels.get("opencard.cloud.ssh_port") or 0) or None,
+        "httpPort": int(labels.get("opencard.cloud.http_port") or 0) or None,
+    }
+    if status == "running":
+        rc, sout, _ = sh(["docker", "stats", "--no-stream", "--format", "{{json .}}", cname], timeout=20)
+        if rc == 0 and sout:
+            try:
+                s = json.loads(sout.splitlines()[0])
+                res["cpuPct"] = float(str(s.get("CPUPerc", "0%")).replace("%", "").strip() or 0)
+                mu = str(s.get("MemUsage", "")).split("/")
+                if len(mu) == 2:
+                    res["memUsageBytes"] = parse_size(mu[0])
+                    res["memLimitBytes"] = parse_size(mu[1])
+                rx, tx = parse_io(s.get("NetIO", ""))
+                res["netRxBytes"] = rx
+                res["netTxBytes"] = tx
+                try:
+                    res["pids"] = int(str(s.get("PIDs", "0")).strip() or 0)
+                except ValueError:
+                    res["pids"] = None
+            except Exception:
+                pass
+        rc, dout, _ = sh(["docker", "ps", "-a", "-s", "--no-trunc", "--filter", "name=^/" + cname + "$", "--format", "{{.Size}}"])
+        if rc == 0 and dout:
+            res["diskUsedBytes"] = parse_size(dout.split()[0])
+        try:
+            # Docker timestamps look like 2026-12-21T02:00:00.123456789Z
+            ts = re.sub(r"\.\d+Z$", "Z", started_at)
+            t0 = time.mktime(time.strptime(ts, "%Y-%m-%dT%H:%M:%SZ")) - time.timezone
+            res["uptimeSec"] = max(0, int(time.time() - t0))
+        except Exception:
+            res["uptimeSec"] = None
+    iid = res.get("id") or ""
+    if iid:
+        with _STORAGE_LOCK:
+            smb = _STORAGE.get(iid)
+        if smb:
+            res["diskMb"] = int(smb)
+    t = traffic_public(iid) if iid else None
+    res["trafficStatus"] = (t.get("status") if t else None) or "normal"
+    res["trafficReason"] = (t.get("reason") if t else None) or None
+    res["traffic"] = t
+    try:
+        res["ubuntuToolsInstalled"] = ubuntu_tools_installed(iid or cname, cname)
+    except Exception:
+        res["ubuntuToolsInstalled"] = False
+    return res
+
+
+def create_instance(body):
+    iid = str(body.get("id") or "").strip()
+    name = str(body.get("name") or "").strip().lower()
+    user_id = str(body.get("userId") or "").strip()
+    domain = str(body.get("domain") or DEFAULT_DOMAIN).strip().lower()
+    root_pw = body.get("rootPassword")
+    if not ID_RE.match(iid):
+        raise ValueError("invalid instance id")
+    if not NAME_RE.match(name):
+        raise ValueError("invalid instance name")
+    if not DOMAIN_RE.match(domain):
+        raise ValueError("invalid domain")
+    if not isinstance(root_pw, str) or not (8 <= len(root_pw) <= 128) or not re.match(r"^[A-Za-z0-9!@#%^&*_.+-]+$", root_pw):
+        raise ValueError("invalid rootPassword")
+    try:
+        ssh_port = int(body.get("sshPort"))
+        http_port = int(body.get("httpPort"))
+    except Exception:
+        raise ValueError("invalid ports")
+    if not (SSH_PORT_MIN <= ssh_port <= SSH_PORT_MAX):
+        raise ValueError("sshPort out of range")
+    if not (HTTP_PORT_MIN <= http_port <= HTTP_PORT_MAX):
+        raise ValueError("httpPort out of range")
+    try:
+        cpu = float(body.get("cpu", 0.1))
+        memory_mb = int(body.get("memoryMb", 256))
+        memory_swap_mb = int(body.get("memorySwapMb", memory_mb))
+        pids_limit = int(body.get("pidsLimit", 64))
+        bandwidth = int(body.get("bandwidthMbps", 10))
+        disk_mb = int(body.get("diskMb", 1024))
+    except Exception:
+        raise ValueError("invalid resource values")
+    if not (0.05 <= cpu <= 1):
+        raise ValueError("cpu out of range")
+    if not (64 <= memory_mb <= 1024) or memory_swap_mb < memory_mb:
+        raise ValueError("memory out of range")
+    if not (16 <= pids_limit <= 512):
+        raise ValueError("pidsLimit out of range")
+    if not (1 <= bandwidth <= 100):
+        raise ValueError("bandwidth out of range")
+    if not (1024 <= disk_mb <= 10240):
+        raise ValueError("diskMb out of range")
+    disk_size_opt = ("%dG" % (disk_mb // 1024)) if disk_mb % 1024 == 0 else ("%dM" % disk_mb)
+
+    cname = container_name(iid)
+    if container_exists(cname):
+        raise RuntimeError("container already exists")
+    # Port collision check: ss listeners + Docker published ports + a real socket bind probe.
+    busy = host_busy_ports()
+    for c in (ssh_port, http_port):
+        if c in busy or not port_bindable_tcp(c):
+            raise PortInUseError(c)
+    ensure_network()
+    cmd = [
+        "docker", "run", "-d", "--name", cname,
+        "--hostname", f"{name}.{domain}",
+        "--network", NETWORK,
+        "--cpus", str(cpu),
+        "--memory", f"{memory_mb}m",
+        "--memory-swap", f"{memory_swap_mb}m",
+        "--pids-limit", str(pids_limit),
+        # XFS pquota backing store on /var/lib/docker: hard cap on the container's writable layer
+        # (default 1GB; accounts with the New Year 5GB promo get 5GB via diskMb=5120)
+        "--storage-opt", "size=" + disk_size_opt,
+        "--restart", "unless-stopped",
+        "--label", f"opencard.cloud.instance={iid}",
+        "--label", f"opencard.cloud.user={user_id}",
+        "--label", f"opencard.cloud.name={name}",
+        "--label", f"opencard.cloud.domain={domain}",
+        "--label", f"opencard.cloud.ssh_port={ssh_port}",
+        "--label", f"opencard.cloud.http_port={http_port}",
+        "-p", f"{ssh_port}:22",
+        "-p", f"127.0.0.1:{http_port}:80",
+        "-e", f"INSTANCE_NAME={name}",
+        "-e", f"CLOUD_DOMAIN={domain}",
+        IMAGE,
+    ]
+    rc, out, err = sh(cmd, timeout=90)
+    if rc != 0:
+        raise RuntimeError("docker run failed: " + (err or out)[-300:])
+    # Set root password via stdin (never appears in process args or env)
+    rc, _, err = sh(["docker", "exec", "-i", cname, "chpasswd"], input_text=f"root:{root_pw}\n", timeout=20)
+    if rc != 0:
+        sh(["docker", "rm", "-f", cname])
+        raise RuntimeError("failed to set root password: " + err[-200:])
+    ssh_keys = _clean_ssh_keys(body.get("sshPublicKeys") or body.get("sshKeys"))
+    ssh_keys_ok = True
+    if ssh_keys:
+        rcK, _, errK = _write_authorized_keys(cname, ssh_keys)
+        if rcK != 0:
+            sys.stderr.write("[ssh-keys] inject failed for %s: %s\n" % (iid, (errK or "")[-200:]))
+            ssh_keys_ok = False
+    try:
+        ip = container_ip(iid)
+        if not ip:
+            raise RuntimeError("container network address not found")
+        with _PORTS_LOCK:
+            _PORTS[iid] = []
+            _WEB_PORTS[iid] = DEFAULT_WEB_PORT
+        save_ports_state()
+        ok, err = write_nginx_conf(iid, name, ip, DEFAULT_WEB_PORT, domain, body.get("domains") or [])
+        if not ok:
+            raise RuntimeError("nginx config test failed: " + err[-200:])
+    except Exception as e:  # noqa
+        sh(["docker", "rm", "-f", cname])
+        remove_nginx_conf(iid)
+        with _PORTS_LOCK:
+            _PORTS.pop(iid, None)
+            _WEB_PORTS.pop(iid, None)
+        save_ports_state()
+        raise RuntimeError("failed to configure nginx: " + str(e))
+    tc_res = apply_tc(cname, bandwidth)
+    ready = wait_web_ready(ip, DEFAULT_WEB_PORT, 8.0)
+    traffic_ensure(iid)
+    save_traffic_state()
+    with _STORAGE_LOCK:
+        _STORAGE[iid] = disk_mb
+    save_storage_state()
+    st = docker_status(cname)
+    st["tc"] = tc_res
+    st["httpReady"] = ready
+    if bool(body.get("installUbuntuTools")):
+        try:
+            st2 = install_ubuntu_tools(iid)
+            if st2:
+                st = st2
+            st["ubuntuToolsInstalled"] = True
+        except Exception as e:  # noqa
+            sys.stderr.write("[ubuntu-tools] auto install failed for %s: %s\n" % (iid, e))
+            st["ubuntuToolsInstalled"] = False
+            st["ubuntuToolsError"] = str(e)
+    st["sshKeysInjected"] = len(ssh_keys) if ssh_keys_ok else 0
+    return st
+
+
+def wait_web_ready(host, web_port, timeout=8.0):
+    """Wait until the container answers HTTP on its bridge IP and web port."""
+    import urllib.request
+    import urllib.error
+    deadline = time.time() + timeout
+    url = f"http://{host}:{int(web_port)}/"
+    while time.time() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=1.5) as r:
+                if r.status:
+                    return True
+        except urllib.error.HTTPError:
+            return True  # any HTTP response means the web app is listening
+        except Exception:
+            time.sleep(0.15)
+    return False
+
+
+def start_instance(iid, bandwidth=10):
+    cname = container_name(iid)
+    if not container_exists(cname):
+        return None
+    if is_traffic_suspended(iid):
+        raise InstanceSuspendedError(SUSPEND_MSG)
+    rc, out, err = sh(["docker", "start", cname], timeout=45)
+    if rc != 0:
+        raise RuntimeError("docker start failed: " + (err or out)[-300:])
+    apply_tc(cname, bandwidth)
+    sync_port_rules(force=True)
+    ip = container_ip(iid)
+    if ip:
+        wait_web_ready(ip, web_port_for(iid), 8.0)
+    return docker_status(cname)
+
+
+def stop_instance(iid):
+    cname = container_name(iid)
+    if not container_exists(cname):
+        return None
+    rc, out, err = sh(["docker", "stop", "-t", "5", cname], timeout=45)
+    if rc != 0:
+        raise RuntimeError("docker stop failed: " + (err or out)[-300:])
+    sync_port_rules(force=True)  # close forwarded ports while the instance is stopped
+    return docker_status(cname)
+
+
+def restart_instance(iid, bandwidth=10):
+    cname = container_name(iid)
+    if not container_exists(cname):
+        return None
+    if is_traffic_suspended(iid):
+        raise InstanceSuspendedError(SUSPEND_MSG)
+    rc, out, err = sh(["docker", "restart", "-t", "5", cname], timeout=60)
+    if rc != 0:
+        raise RuntimeError("docker restart failed: " + (err or out)[-300:])
+    apply_tc(cname, bandwidth)
+    sync_port_rules(force=True)
+    ip = container_ip(iid)
+    if ip:
+        wait_web_ready(ip, web_port_for(iid), 8.0)
+    return docker_status(cname)
+
+
+def delete_instance(iid):
+    cname = container_name(iid)
+    existed = container_exists(cname)
+    if existed:
+        rc, out, err = sh(["docker", "rm", "-f", cname], timeout=45)
+        if rc != 0:
+            raise RuntimeError("docker rm failed: " + (err or out)[-300:])
+    remove_nginx_conf(iid)
+    with _TRAFFIC_LOCK:
+        _TRAFFIC.pop(iid, None)
+    save_traffic_state()
+    with _PORTS_LOCK:
+        had_ports = bool(_PORTS.pop(iid, None))
+        _WEB_PORTS.pop(iid, None)
+    with _UT_LOCK:
+        _UT_STATE.pop(iid, None)
+    save_ubuntu_tools_state()
+    with _STORAGE_LOCK:
+        _STORAGE.pop(iid, None)
+    save_storage_state()
+    sync_port_rules(force=True)
+    save_ports_state()
+    if had_ports:
+        sys.stderr.write("[ports] cleaned up forwarded ports of deleted instance %s\n" % iid)
+    return {"ok": True, "existed": existed}
+
+
+def _container_upper_dir(cname):
+    rc, out, _ = sh(["docker", "inspect", cname, "--format", "{{.GraphDriver.Data.UpperDir}}"], timeout=15)
+    if rc != 0:
+        return None
+    p = (out or "").strip()
+    return p or None
+
+
+def _project_id_of_path(path):
+    rc, out, err = sh(["lsattr", "-pd", path], timeout=15)
+    if rc != 0:
+        raise RuntimeError("lsattr failed: " + ((err or out) or "")[-200:])
+    m = re.match(r"^\s*(\d+)\s", out or "")
+    if not m:
+        raise RuntimeError("XFS project id not found")
+    return int(m.group(1))
+
+
+def _xfs_quota_report(projid):
+    rc, out, _ = sh(["xfs_quota", "-x", "-c", "report -p -b", "/var/lib/docker"], timeout=15)
+    if rc != 0:
+        return None
+    for line in (out or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[0] == ("#%d" % projid):
+            try:
+                used_blocks, soft_blocks, hard_blocks = int(parts[1]), int(parts[2]), int(parts[3])
+                return {"usedBytes": used_blocks * 1024, "softBytes": soft_blocks * 1024, "hardBytes": hard_blocks * 1024}
+            except ValueError:
+                return None
+    return None
+
+
+def resize_instance_storage(iid, disk_mb):
+    """Grow the XFS project quota (writable layer) of an existing container in place.
+
+    Docker applies --storage-opt size as an XFS pquota project limit on the container's
+    overlay2 upper dir. Raising that limit with xfs_quota takes effect immediately for the
+    running container and is not reset by docker restart/start (verified on this host), so
+    no container recreation or data copy is needed. Shrinking is refused.
+    """
+    try:
+        disk_mb = int(disk_mb)
+    except Exception:
+        raise ValueError("invalid diskMb")
+    if not (1024 <= disk_mb <= 10240):
+        raise ValueError("diskMb out of range (1024-10240)")
+    cname = container_name(iid)
+    if not container_exists(cname):
+        return None
+    with _STORAGE_LOCK:
+        cur = _STORAGE.get(iid)
+    if cur is not None and disk_mb < int(cur):
+        raise ValueError("storage shrink is not supported")
+    upper = _container_upper_dir(cname)
+    if not upper or not os.path.isdir(upper):
+        raise RuntimeError("container writable layer not found")
+    projid = _project_id_of_path(upper)
+    size = ("%dG" % (disk_mb // 1024)) if disk_mb % 1024 == 0 else ("%dM" % disk_mb)
+    rc, out, err = sh(["xfs_quota", "-x", "-c", "limit -p bhard=%s bsoft=%s %d" % (size, size, projid), "/var/lib/docker"], timeout=20)
+    if rc != 0:
+        raise RuntimeError("xfs_quota limit failed: " + ((err or out) or "")[-200:])
+    with _STORAGE_LOCK:
+        _STORAGE[iid] = disk_mb
+    save_storage_state()
+    st = docker_status(cname)
+    st["diskMb"] = disk_mb
+    st["storage"] = {"projectId": projid, "diskMb": disk_mb, "quota": _xfs_quota_report(projid)}
+    return st
+
+
+def exec_command(iid, command):
+    cname = container_name(iid)
+    meta = container_meta(cname)
+    if meta is None:
+        return None
+    if not meta["running"]:
+        raise RuntimeError("instance is not running")
+    if not isinstance(command, str) or not command.strip() or len(command) > 4000:
+        raise ValueError("invalid command")
+    try:
+        p = subprocess.run(["docker", "exec", cname, "/bin/sh", "-c", command], capture_output=True, text=True, timeout=20)
+        out, err, rc = p.stdout or "", p.stderr or "", p.returncode
+    except subprocess.TimeoutExpired as e:
+        out = (e.stdout or "") if isinstance(e.stdout, str) else ""
+        err = ((e.stderr or "") if isinstance(e.stderr, str) else "") + "\n[timeout] 20\ucd08 \uc548\uc5d0 \ub05d\ub098\uc9c0 \uc54a\uc544 \uc911\ub2e8\ud588\uc5b4\uc694."
+        rc = 124
+    limit = 65536
+    truncated = False
+    if len(out) > limit:
+        out = out[:limit]; truncated = True
+    if len(err) > limit:
+        err = err[:limit]; truncated = True
+    output = out + (("\n" if out and err else "") + err if err else "")
+    if len(output) > limit:
+        output = output[:limit]; truncated = True
+    return {"stdout": out, "stderr": err, "exitCode": rc, "output": output, "truncated": truncated}
+
+
+def container_logs(iid, tail=100):
+    cname = container_name(iid)
+    if not container_exists(cname):
+        return None
+    try:
+        p = subprocess.run(["docker", "logs", "--tail", str(tail), "--timestamps", cname],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
+        txt = (p.stdout or b"").decode("utf-8", "replace")
+    except subprocess.TimeoutExpired:
+        txt = "[timeout] docker logs"
+    limit = 131072
+    truncated = len(txt) > limit
+    return {"logs": txt[:limit], "truncated": truncated}
+
+
+def reset_root_password(iid, root_pw):
+    cname = container_name(iid)
+    meta = container_meta(cname)
+    if meta is None:
+        return None
+    if not meta["running"]:
+        raise RuntimeError("instance is not running")
+    if not isinstance(root_pw, str) or not (8 <= len(root_pw) <= 128) or not re.match(r"^[A-Za-z0-9!@#%^&*_.+-]+$", root_pw):
+        raise ValueError("invalid rootPassword")
+    rc, _, err = sh(["docker", "exec", "-i", cname, "chpasswd"], input_text=f"root:{root_pw}\n", timeout=20)
+    if rc != 0:
+        raise RuntimeError("failed to set root password: " + err[-200:])
+    return {"ok": True}
+
+
+SSH_KEY_LINE_RE = re.compile(
+    r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|"
+    r"sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com)\s+[A-Za-z0-9+/=]{20,}(\s+[^\r\n]{1,160})?$"
+)
+
+
+def _clean_ssh_keys(keys):
+    if keys is None:
+        return []
+    if not isinstance(keys, list):
+        raise ValueError("sshPublicKeys must be a list")
+    out = []
+    for k in keys:
+        if not isinstance(k, str):
+            continue
+        line = k.strip()
+        if not line or len(line) > 2048 or "\n" in line or "\r" in line:
+            raise ValueError("invalid ssh public key line")
+        if not SSH_KEY_LINE_RE.match(line):
+            raise ValueError("invalid ssh public key format")
+        if line not in out:
+            out.append(line)
+    if len(out) > 20:
+        raise ValueError("too many ssh keys")
+    return out
+
+
+def _write_authorized_keys(cname, keys):
+    content = ("\n".join(keys) + "\n") if keys else ""
+    return sh(
+        ["docker", "exec", "-i", cname, "/bin/sh", "-c",
+         "mkdir -p /root/.ssh && chmod 700 /root/.ssh && cat > /root/.ssh/authorized_keys && "
+         "chmod 600 /root/.ssh/authorized_keys && chown -R root:root /root/.ssh"],
+        input_text=content, timeout=20
+    )
+
+
+def set_instance_ssh_keys(iid, keys):
+    cname = container_name(iid)
+    meta = container_meta(cname)
+    if meta is None:
+        return None
+    if not meta["running"]:
+        raise RuntimeError("instance is not running")
+    cleaned = _clean_ssh_keys(keys)
+    rc, _, err = _write_authorized_keys(cname, cleaned)
+    if rc != 0:
+        raise RuntimeError("failed to write authorized_keys: " + (err or "")[-200:])
+    return {"ok": True, "count": len(cleaned), "keys": len(cleaned), "sshKeysInjected": len(cleaned)}
+
+
+def bandwidth_from_labels(cname):
+    st = docker_status(cname)
+    return 10
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "OpenCardCloudAgent/1.0"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):  # concise logs without headers/tokens
+        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+
+    def _send(self, code, obj):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _authed(self):
+        if not TOKEN:
+            return False
+        h = self.headers.get("Authorization", "")
+        m = re.match(r"^Bearer\s+(\S+)$", h)
+        if not m:
+            return False
+        return hmac.compare_digest(m.group(1), TOKEN)
+
+    def _body(self):
+        try:
+            n = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            n = 0
+        if n <= 0:
+            return {}
+        if n > 64 * 1024:
+            raise ValueError("body too large")
+        raw = self.rfile.read(n)
+        return json.loads(raw.decode("utf-8"))
+
+    def do_GET(self):
+        p = urlparse(self.path).path.rstrip("/") or "/"
+        if p == "/health":
+            rc, out, _ = sh(["docker", "info", "--format", "{{.ServerVersion}}"], timeout=10)
+            rc2, addrs, _ = sh(["ip", "-4", "-o", "addr", "show", "dev", "warp"])
+            rc3, names, _ = sh(["docker", "ps", "-a", "--filter", "label=opencard.cloud.instance", "--format", "{{.Names}}"])
+            return self._send(200, {
+                "ok": True, "service": "opencard-cloud-agent", "docker": rc == 0,
+                "dockerVersion": out if rc == 0 else None,
+                "containers": len([x for x in names.splitlines() if x.strip()]),
+                "warp": {"up": rc2 == 0 and "inet" in addrs},
+                "trafficMonitor": dict(_MONITOR_INFO),
+                "portRules": sum(len(v) for v in _PORTS.values()),
+                "time": int(time.time()),
+            })
+        if not self._authed():
+            return self._send(401, {"error": "unauthorized"})
+        if p == "/instances":
+            rc, out, _ = sh(["docker", "ps", "-a", "--filter", "label=opencard.cloud.instance",
+                             "--format", '{{.Label "opencard.cloud.instance"}}'])
+            items = []
+            for iid in [x.strip() for x in out.splitlines() if x.strip()]:
+                items.append(docker_status(container_name(iid)))
+            return self._send(200, {"instances": items})
+        m = re.match(r"^/instances/([a-z0-9]+)/status$", p)
+        if m:
+            iid = m.group(1)
+            if not ID_RE.match(iid):
+                return self._send(400, {"error": "invalid id"})
+            return self._send(200, docker_status(container_name(iid)))
+        if p == "/used-ports":
+            busy = sorted(x for x in host_busy_ports()
+                          if (SSH_PORT_MIN <= x <= SSH_PORT_MAX) or (HTTP_PORT_MIN <= x <= HTTP_PORT_MAX))
+            return self._send(200, {"ok": True, "ports": busy,
+                                    "sshRange": [SSH_PORT_MIN, SSH_PORT_MAX],
+                                    "httpOffset": HTTP_PORT_MIN - SSH_PORT_MIN})
+        if p == "/traffic":
+            with _TRAFFIC_LOCK:
+                ids = list(_TRAFFIC.keys())
+            items = []
+            for iid in ids:
+                t = traffic_public(iid) or {}
+                it = {"id": iid}
+                it.update(t)
+                items.append(it)
+            return self._send(200, {"instances": items, "monitor": dict(_MONITOR_INFO)})
+        m = re.match(r"^/instances/([a-z0-9]+)/traffic$", p)
+        if m:
+            iid = m.group(1)
+            if not ID_RE.match(iid):
+                return self._send(400, {"error": "invalid id"})
+            t = traffic_public(iid)
+            if t is None:
+                if not container_exists(container_name(iid)):
+                    return self._send(404, {"error": "instance not found"})
+                t = traffic_ensure(iid)
+                t = traffic_public(iid)
+            return self._send(200, {"id": iid, "traffic": t})
+        m = re.match(r"^/instances/([a-z0-9]+)/logs$", p)
+        if m:
+            iid = m.group(1)
+            if not ID_RE.match(iid):
+                return self._send(400, {"error": "invalid id"})
+            qs = urlparse(self.path).query
+            tail = 100
+            for kv in qs.split("&"):
+                if kv.startswith("tail="):
+                    try:
+                        tail = max(1, min(500, int(kv.split("=", 1)[1])))
+                    except ValueError:
+                        tail = 100
+            r = container_logs(iid, tail)
+            if r is None:
+                return self._send(404, {"error": "instance not found"})
+            return self._send(200, r)
+        m = re.match(r"^/instances/([a-z0-9]+)/ports$", p)
+        if m:
+            iid = m.group(1)
+            if not ID_RE.match(iid):
+                return self._send(400, {"error": "invalid id"})
+            if not container_exists(container_name(iid)):
+                return self._send(404, {"error": "instance not found"})
+            return self._send(200, {"ok": True, "id": iid, "ip": container_ip(iid),
+                                    "running": container_is_running(iid), "webPort": web_port_for(iid),
+                                    "range": {"min": PORT_MIN, "max": PORT_MAX},
+                                    "ports": port_rules_for(iid)})
+        return self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        if not self._authed():
+            return self._send(401, {"error": "unauthorized"})
+        p = urlparse(self.path).path.rstrip("/") or "/"
+        try:
+            if p == "/instances":
+                body = self._body()
+                st = create_instance(body)
+                return self._send(201, st)
+            m = re.match(r"^/instances/([a-z0-9]+)/(start|stop|restart)$", p)
+            if m:
+                iid, action = m.group(1), m.group(2)
+                if not ID_RE.match(iid):
+                    return self._send(400, {"error": "invalid id"})
+                try:
+                    if action == "start":
+                        st = start_instance(iid)
+                    elif action == "stop":
+                        st = stop_instance(iid)
+                    else:
+                        st = restart_instance(iid)
+                except InstanceSuspendedError as e:
+                    return self._send(403, {"error": "instance_suspended", "message": str(e), "traffic": traffic_public(iid)})
+                if st is None:
+                    return self._send(404, {"error": "instance not found"})
+                return self._send(200, st)
+            m = re.match(r"^/instances/([a-z0-9]+)/clear-flag$", p)
+            if m:
+                iid = m.group(1)
+                if not ID_RE.match(iid):
+                    return self._send(400, {"error": "invalid id"})
+                t = clear_traffic_flag(iid)
+                if t is None:
+                    return self._send(404, {"error": "instance not found"})
+                return self._send(200, {"ok": True, "traffic": t})
+            m = re.match(r"^/instances/([a-z0-9]+)/domains$", p)
+            if m:
+                iid = m.group(1)
+                if not ID_RE.match(iid):
+                    return self._send(400, {"error": "invalid id"})
+                body = self._body()
+                domains = body.get("domains") if isinstance(body.get("domains"), list) else []
+                res = set_custom_domains(iid, domains)
+                if res is None:
+                    return self._send(404, {"error": "instance not found"})
+                return self._send(200, res)
+            m = re.match(r"^/instances/([a-z0-9]+)/exec$", p)
+            if m:
+                iid = m.group(1)
+                if not ID_RE.match(iid):
+                    return self._send(400, {"error": "invalid id"})
+                body = self._body()
+                command = body.get("command")
+                try:
+                    res = exec_command(iid, command)
+                except RuntimeError as e:
+                    return self._send(409, {"error": str(e)})
+                if res is None:
+                    return self._send(404, {"error": "instance not found"})
+                return self._send(200, res)
+            m = re.match(r"^/instances/([a-z0-9]+)/reset-password$", p)
+            if m:
+                iid = m.group(1)
+                if not ID_RE.match(iid):
+                    return self._send(400, {"error": "invalid id"})
+                body = self._body()
+                try:
+                    res = reset_root_password(iid, body.get("rootPassword"))
+                except RuntimeError as e:
+                    return self._send(409, {"error": str(e)})
+                if res is None:
+                    return self._send(404, {"error": "instance not found"})
+                return self._send(200, res)
+            m = re.match(r"^/instances/([a-z0-9]+)/install-ubuntu-tools$", p)
+            if m:
+                iid = m.group(1)
+                if not ID_RE.match(iid):
+                    return self._send(400, {"error": "invalid id"})
+                try:
+                    res = install_ubuntu_tools(iid)
+                except RuntimeError as e:
+                    return self._send(409, {"error": str(e)})
+                if res is None:
+                    return self._send(404, {"error": "instance not found"})
+                return self._send(200, res)
+            m = re.match(r"^/instances/([a-z0-9]+)/uninstall-ubuntu-tools$", p)
+            if m:
+                iid = m.group(1)
+                if not ID_RE.match(iid):
+                    return self._send(400, {"error": "invalid id"})
+                try:
+                    res = uninstall_ubuntu_tools(iid)
+                except RuntimeError as e:
+                    return self._send(409, {"error": str(e)})
+                if res is None:
+                    return self._send(404, {"error": "instance not found"})
+                return self._send(200, res)
+            m = re.match(r"^/instances/([a-z0-9]+)/ssh-keys$", p)
+            if m:
+                iid = m.group(1)
+                if not ID_RE.match(iid):
+                    return self._send(400, {"error": "invalid id"})
+                body = self._body()
+                try:
+                    res = set_instance_ssh_keys(iid, body.get("keys"))
+                except RuntimeError as e:
+                    return self._send(409, {"error": str(e)})
+                if res is None:
+                    return self._send(404, {"error": "instance not found"})
+                return self._send(200, res)
+            m = re.match(r"^/instances/([a-z0-9]+)/ports$", p)
+            if m:
+                iid = m.group(1)
+                if not ID_RE.match(iid):
+                    return self._send(400, {"error": "invalid id"})
+                body = self._body()
+                res = add_instance_port(iid, body)
+                if res is None:
+                    return self._send(404, {"error": "instance not found"})
+                return self._send(201, dict(res, ok=True))
+            m = re.match(r"^/instances/([a-z0-9]+)/storage$", p)
+            if m:
+                iid = m.group(1)
+                if not ID_RE.match(iid):
+                    return self._send(400, {"error": "invalid id"})
+                body = self._body()
+                try:
+                    res = resize_instance_storage(iid, body.get("diskMb"))
+                except RuntimeError as e:
+                    return self._send(409, {"error": str(e)})
+                if res is None:
+                    return self._send(404, {"error": "instance not found"})
+                return self._send(200, res)
+            m = re.match(r"^/instances/([a-z0-9]+)/web-port$", p)
+            if m:
+                iid = m.group(1)
+                if not ID_RE.match(iid):
+                    return self._send(400, {"error": "invalid id"})
+                body = self._body()
+                res = set_instance_web_port(iid, body.get("webPort"))
+                if res is None:
+                    return self._send(404, {"error": "instance not found"})
+                return self._send(200, res)
+            return self._send(404, {"error": "not found"})
+        except PortInUseError as e:
+            return self._send(409, {"error": str(e), "code": "port_in_use", "port": e.port})
+        except ConflictError as e:
+            return self._send(409, {"error": str(e)})
+        except ValueError as e:
+            return self._send(400, {"error": str(e)})
+        except Exception as e:  # noqa
+            traceback.print_exc()
+            return self._send(500, {"error": str(e)})
+
+    def do_DELETE(self):
+        if not self._authed():
+            return self._send(401, {"error": "unauthorized"})
+        p = urlparse(self.path).path.rstrip("/") or "/"
+        m = re.match(r"^/instances/([a-z0-9]+)/ports/([a-z0-9]+)$", p)
+        if m:
+            iid, port_id = m.group(1), m.group(2)
+            if not ID_RE.match(iid):
+                return self._send(400, {"error": "invalid id"})
+            try:
+                res = remove_instance_port(iid, port_id)
+                return self._send(200, dict(res, ok=True))
+            except Exception as e:  # noqa
+                traceback.print_exc()
+                return self._send(500, {"error": str(e)})
+        m = re.match(r"^/instances/([a-z0-9]+)$", p)
+        if m:
+            iid = m.group(1)
+            if not ID_RE.match(iid):
+                return self._send(400, {"error": "invalid id"})
+            try:
+                return self._send(200, delete_instance(iid))
+            except Exception as e:  # noqa
+                traceback.print_exc()
+                return self._send(500, {"error": str(e)})
+        return self._send(404, {"error": "not found"})
+
+
+def main():
+    if not TOKEN or len(TOKEN) < 16:
+        sys.stderr.write("AGENT_TOKEN is missing or too short\n")
+        sys.exit(1)
+    # Best-effort: make sure Docker network exists at boot
+    try:
+        ensure_network()
+    except Exception as e:  # noqa
+        sys.stderr.write("network ensure failed: %s\n" % e)
+    load_traffic_state()
+    load_ports_state()
+    load_ubuntu_tools_state()
+    load_storage_state()
+    try:
+        sync_port_rules(force=True)
+    except Exception as e:  # noqa
+        sys.stderr.write("ports initial sync failed: %s\n" % e)
+    threading.Thread(target=monitor_loop, name="traffic-monitor", daemon=True).start()
+    srv = ThreadingHTTPServer((LISTEN, PORT), Handler)
+    srv.daemon_threads = True
+    sys.stderr.write("opencard-cloud-agent listening on %s:%d\n" % (LISTEN, PORT))
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
+
