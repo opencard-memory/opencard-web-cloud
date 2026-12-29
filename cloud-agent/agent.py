@@ -28,6 +28,16 @@ LISTEN = os.environ.get("AGENT_LISTEN", "127.0.0.1")
 PORT = int(os.environ.get("AGENT_PORT", "18787"))
 TOKEN = os.environ.get("AGENT_TOKEN", "")
 NETWORK = os.environ.get("AGENT_NETWORK", "opencard-cloud-net")
+# HDD storage pool: a second Docker daemon (docker-hdd.service) whose data-root is the
+# 1TB HDD (/mnt/e/docker, XFS pquota). General free (1GB) instances are created there;
+# promo (5GB) / special gift (10GB) instances stay on the fast SSD pool (/var/lib/docker).
+HDD_DOCKER_HOST = os.environ.get("AGENT_HDD_DOCKER_HOST", "unix:///var/run/docker-hdd.sock")
+HDD_DOCKER_ROOT = os.environ.get("AGENT_HDD_DOCKER_ROOT", "/mnt/e/docker")
+HDD_NETWORK = os.environ.get("AGENT_HDD_NETWORK", "opencard-cloud-hdd-net")
+HDD_BRIDGE = os.environ.get("AGENT_HDD_BRIDGE", "br-cloud-hdd")
+HDD_SUBNET = os.environ.get("AGENT_HDD_SUBNET", "172.31.251.0/24")
+HDD_GATEWAY = os.environ.get("AGENT_HDD_GATEWAY", "172.31.251.1")
+HDD_DISK_MAX_MB = int(os.environ.get("AGENT_HDD_DISK_MAX_MB", "1024"))
 IMAGE = os.environ.get("AGENT_IMAGE", "opencard-alpine-ssh:latest")
 NGINX_CONF_DIR = os.environ.get("AGENT_NGINX_CONF_DIR", "/etc/nginx/conf.d")
 NGINX_CERT = os.environ.get("AGENT_NGINX_CERT", "/etc/nginx/cloud-certs/cloud-wildcard.crt")
@@ -208,7 +218,7 @@ def container_outbound_connections(cname, pid=None):
     spam and bot fan-out are visible even for short-lived connections.
     """
     if pid is None:
-        rc, pid, _ = sh(["docker", "inspect", "-f", "{{.State.Pid}}", cname], timeout=10)
+        rc, pid, _ = sh(daemon_for(cname) + ["inspect", "-f", "{{.State.Pid}}", cname], timeout=10)
         if rc != 0 or not pid.isdigit() or pid == "0":
             return None
     rc, out, _ = sh(["nsenter", "-t", pid, "-n", "ss", "-Htn"], timeout=10)
@@ -232,7 +242,7 @@ def container_outbound_connections(cname, pid=None):
 
 
 def stop_container_for_abuse(cname):
-    rc, out, err = sh(["docker", "stop", "-t", "5", cname], timeout=45)
+    rc, out, err = sh(daemon_for(cname) + ["stop", "-t", "5", cname], timeout=45)
     if rc != 0:
         sys.stderr.write("[traffic] docker stop failed for %s: %s\n" % (cname, (err or out)[-200:]))
     return rc == 0
@@ -260,27 +270,36 @@ def clear_traffic_flag(iid):
 
 
 def monitor_once():
-    rc, names_out, _ = sh(["docker", "ps", "-a", "--filter", "label=opencard.cloud.instance",
-                           "--format", '{{.Names}}\t{{.Label "opencard.cloud.instance"}}\t{{.State}}'], timeout=20)
     containers = {}
-    if rc == 0:
+    all_daemons_ok = True
+    for pref, is_hdd in ((["docker"], False), (hdd_docker(), True)):
+        rc, names_out, _ = sh(pref + ["ps", "-a", "--filter", "label=opencard.cloud.instance",
+                                      "--format", '{{.Names}}\t{{.Label "opencard.cloud.instance"}}\t{{.State}}'], timeout=20)
+        if rc != 0:
+            all_daemons_ok = False
+            continue
         for ln in names_out.splitlines():
             p = ln.split("\t")
             if len(p) >= 3 and p[1].strip():
-                containers[p[1].strip()] = {"name": p[0].strip(), "state": p[2].strip()}
+                containers[p[1].strip()] = {"name": p[0].strip(), "state": p[2].strip(), "hdd": is_hdd}
     # prune monitor state for deleted instances; make sure existing ones are tracked
     with _TRAFFIC_LOCK:
-        for iid in list(_TRAFFIC.keys()):
-            if iid not in containers:
-                del _TRAFFIC[iid]
+        if all_daemons_ok:
+            for iid in list(_TRAFFIC.keys()):
+                if iid not in containers:
+                    del _TRAFFIC[iid]
         for iid in containers:
             if iid not in _TRAFFIC:
                 _TRAFFIC[iid] = _default_traffic()
-    running = [(iid, c["name"]) for iid, c in containers.items() if c["state"] == "running"]
+    running = [(iid, c["name"], c["hdd"]) for iid, c in containers.items() if c["state"] == "running"]
     stats = {}
-    if running:
-        rc, out, _ = sh(["docker", "stats", "--no-stream", "--format",
-                         "{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.NetIO}}\t{{.PIDs}}"] + [c for _, c in running], timeout=40)
+    for is_hdd in (False, True):
+        grp = [c for _, c, h in running if h == is_hdd]
+        if not grp:
+            continue
+        pref = hdd_docker() if is_hdd else ["docker"]
+        rc, out, _ = sh(pref + ["stats", "--no-stream", "--format",
+                                "{{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.NetIO}}\t{{.PIDs}}"] + grp, timeout=40)
         if rc == 0:
             for ln in out.splitlines():
                 p = ln.split("\t")
@@ -288,14 +307,14 @@ def monitor_once():
                     stats[p[0].strip()] = p[1:]
     now = time.time()
     now_iso = iso_now()
-    for iid, cname in running:
+    for iid, cname, _is_hdd in running:
         try:
             st = stats.get(cname)
             if not st:
                 continue
             e = traffic_ensure(iid)
             cpu_pct = float(str(st[0]).replace("%", "").strip() or 0)
-            rcq, nano, _ = sh(["docker", "inspect", "-f", "{{.HostConfig.NanoCpus}}", cname], timeout=10)
+            rcq, nano, _ = sh(daemon_for(cname) + ["inspect", "-f", "{{.HostConfig.NanoCpus}}", cname], timeout=10)
             try:
                 quota_cpus = float(nano) / 1e9 if (rcq == 0 and nano and nano.strip() not in ("0", "<no value>")) else 0.1
             except ValueError:
@@ -471,23 +490,65 @@ def container_name(iid):
     return "oc-" + iid
 
 
+def hdd_docker():
+    """Docker CLI prefix for the HDD-pool daemon (docker-hdd.service)."""
+    return ["docker", "-H", HDD_DOCKER_HOST]
+
+
+def daemon_for(cname):
+    """Docker CLI prefix of the daemon that owns container `cname` (HDD pool or default SSD pool)."""
+    if cname and cname.startswith("oc-"):
+        rc, out, _ = sh(hdd_docker() + ["inspect", "-f", "{{.Id}}", cname], timeout=15)
+        if rc == 0 and out:
+            return hdd_docker()
+    return ["docker"]
+
+
 def container_exists(cname):
     rc, out, _ = sh(["docker", "inspect", "-f", "{{.Id}}", cname])
+    if rc == 0 and bool(out):
+        return True
+    rc, out, _ = sh(hdd_docker() + ["inspect", "-f", "{{.Id}}", cname])
     return rc == 0 and bool(out)
+
+
+def hdd_pool_ready():
+    """True when the HDD Docker daemon answers and its data-root is mounted."""
+    if not os.path.isdir(HDD_DOCKER_ROOT):
+        return False
+    rc, _, _ = sh(hdd_docker() + ["info", "--format", "{{.ServerVersion}}"], timeout=10)
+    return rc == 0
+
+
+def ensure_hdd_network():
+    rc, _, _ = sh(hdd_docker() + ["network", "inspect", HDD_NETWORK])
+    if rc == 0:
+        return
+    rc, out, err = sh(hdd_docker() + [
+        "network", "create", "--driver", "bridge",
+        "--subnet", HDD_SUBNET, "--gateway", HDD_GATEWAY,
+        "--opt", "com.docker.network.bridge.name=" + HDD_BRIDGE,
+        HDD_NETWORK,
+    ])
+    if rc != 0:
+        raise RuntimeError("hdd docker network create failed: " + (err or out))
 
 
 def ensure_network():
     rc, _, _ = sh(["docker", "network", "inspect", NETWORK])
-    if rc == 0:
-        return
-    rc, out, err = sh([
-        "docker", "network", "create", "--driver", "bridge",
-        "--subnet", "172.31.250.0/24", "--gateway", "172.31.250.1",
-        "--opt", "com.docker.network.bridge.name=br-cloud",
-        NETWORK,
-    ])
     if rc != 0:
-        raise RuntimeError("docker network create failed: " + err)
+        rc, out, err = sh([
+            "docker", "network", "create", "--driver", "bridge",
+            "--subnet", "172.31.250.0/24", "--gateway", "172.31.250.1",
+            "--opt", "com.docker.network.bridge.name=br-cloud",
+            NETWORK,
+        ])
+        if rc != 0:
+            raise RuntimeError("docker network create failed: " + (err or out))
+    try:
+        ensure_hdd_network()
+    except Exception as e:  # noqa
+        sys.stderr.write("[hdd] network ensure failed: %s\n" % e)
 
 
 def write_nginx_conf(iid, name, upstream_ip, web_port, domain, custom_domains=None):
@@ -548,7 +609,7 @@ server {{
 
 def container_meta(cname):
     """Return labels-based metadata for an existing container."""
-    rc, out, _ = sh(["docker", "inspect", cname])
+    rc, out, _ = sh(daemon_for(cname) + ["inspect", cname])
     if rc != 0:
         return None
     try:
@@ -608,18 +669,20 @@ _PORTS_SIG = None
 
 
 def container_ip(iid):
-    """Current bridge IP (172.31.250.x) of the instance container, or None."""
-    rc, out, _ = sh(["docker", "inspect", "-f",
-                     '{{with index .NetworkSettings.Networks "' + NETWORK + '"}}{{.IPAddress}}{{end}}',
-                     container_name(iid)], timeout=10)
-    ip = (out or "").strip()
-    if rc == 0 and re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip):
-        return ip
+    """Current bridge IP (172.31.250.x SSD pool / 172.31.251.x HDD pool) of the instance container, or None."""
+    cname = container_name(iid)
+    for pref, net in ((["docker"], NETWORK), (hdd_docker(), HDD_NETWORK)):
+        rc, out, _ = sh(pref + ["inspect", "-f",
+                                '{{with index .NetworkSettings.Networks "' + net + '"}}{{.IPAddress}}{{end}}',
+                                cname], timeout=10)
+        ip = (out or "").strip()
+        if rc == 0 and re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip):
+            return ip
     return None
 
 
 def container_is_running(iid):
-    rc, out, _ = sh(["docker", "inspect", "-f", "{{.State.Running}}", container_name(iid)], timeout=10)
+    rc, out, _ = sh(daemon_for(container_name(iid)) + ["inspect", "-f", "{{.State.Running}}", container_name(iid)], timeout=10)
     return rc == 0 and (out or "").strip() == "true"
 
 
@@ -695,13 +758,14 @@ def port_bindable_tcp(port):
 
 
 def host_busy_ports():
-    """TCP ports occupied on this host: ss listeners + Docker published ports."""
+    """TCP ports occupied on this host: ss listeners + Docker published ports (both pools)."""
     tcp, _ = host_listening_ports()
     busy = set(tcp)
-    rc, out, _ = sh(["docker", "ps", "-a", "--format", "{{.Ports}}"], timeout=10)
-    if rc == 0 and out:
-        for m in re.finditer(r":(\d+)->", out):
-            busy.add(int(m.group(1)))
+    for pref in (["docker"], hdd_docker()):
+        rc, out, _ = sh(pref + ["ps", "-a", "--format", "{{.Ports}}"], timeout=10)
+        if rc == 0 and out:
+            for m in re.finditer(r":(\d+)->", out):
+                busy.add(int(m.group(1)))
     return busy
 
 
@@ -1017,7 +1081,7 @@ def set_instance_web_port(iid, web_port):
 
 def host_veth_for(cname):
     """Find host veth interface name of the container's eth0."""
-    rc, pid, _ = sh(["docker", "inspect", "-f", "{{.State.Pid}}", cname])
+    rc, pid, _ = sh(daemon_for(cname) + ["inspect", "-f", "{{.State.Pid}}", cname])
     if rc != 0 or not pid.isdigit() or pid == "0":
         return None
     rc, out, _ = sh(["nsenter", "-t", pid, "-n", "ip", "-o", "link", "show", "eth0"])
@@ -1079,6 +1143,9 @@ def ensure_tc_running():
                      "--format", '{{.Names}}\t{{.Label "opencard.cloud.instance"}}'], timeout=20)
     if rc != 0:
         return
+    hrc, hout, _ = sh(hdd_docker() + ["ps", "--filter", "label=opencard.cloud.instance",
+                                      "--format", '{{.Names}}\t{{.Label "opencard.cloud.instance"}}'], timeout=20)
+    out = out + ("\n" if out and hrc == 0 and hout else "") + (hout if hrc == 0 else "")
     for ln in out.splitlines():
         p = ln.split("\t")
         if len(p) < 2 or not p[0].strip():
@@ -1097,8 +1164,13 @@ def ensure_nginx_running():
     """Keep the nginx upstream IP in sync with running instances after a Docker restart."""
     rc, out, _ = sh(["docker", "ps", "--filter", "label=opencard.cloud.instance",
                      "--format", '{{.Names}}\t{{.Label "opencard.cloud.instance"}}'], timeout=20)
-    if rc != 0:
+    hrc, hout, _ = sh(hdd_docker() + ["ps", "--filter", "label=opencard.cloud.instance",
+                                      "--format", '{{.Names}}\t{{.Label "opencard.cloud.instance"}}'], timeout=20)
+    if rc != 0 and hrc != 0:
         return
+    out = (out if rc == 0 else "")
+    if hrc == 0 and hout:
+        out = out + ("\n" if out else "") + hout
     for ln in out.splitlines():
         p = ln.split("\t")
         if len(p) < 2 or not p[0].strip():
@@ -1152,11 +1224,12 @@ def save_ubuntu_tools_state():
 
 def _ubuntu_tools_probe(cname):
     """True/False when the container is running; None when it cannot be inspected now."""
-    rc, out, _ = sh(["docker", "inspect", "-f", "{{.State.Running}}", cname], timeout=10)
+    dp = daemon_for(cname)
+    rc, out, _ = sh(dp + ["inspect", "-f", "{{.State.Running}}", cname], timeout=10)
     if rc != 0 or out.strip() != "true":
         return None
-    rc, _, _ = sh(["docker", "exec", cname, "sh", "-c",
-                   "test -x /usr/local/bin/ubuntu-to-alpine && test -e /usr/bin/apt && test -e /usr/bin/systemctl"], timeout=10)
+    rc, _, _ = sh(dp + ["exec", cname, "sh", "-c",
+                        "test -x /usr/local/bin/ubuntu-to-alpine && test -e /usr/bin/apt && test -e /usr/bin/systemctl"], timeout=10)
     return rc == 0
 
 
@@ -1208,7 +1281,7 @@ def install_ubuntu_tools(iid):
         raise RuntimeError("ubuntu-to-alpine script is unavailable")
     cmd = ("set -e; mkdir -p /usr/local/bin; cat > /usr/local/bin/ubuntu-to-alpine; "
            "chmod 755 /usr/local/bin/ubuntu-to-alpine; /usr/local/bin/ubuntu-to-alpine --install")
-    rc, out, err = sh(["docker", "exec", "-i", cname, "sh", "-c", cmd], input_text=script, timeout=60)
+    rc, out, err = sh(daemon_for(cname) + ["exec", "-i", cname, "sh", "-c", cmd], input_text=script, timeout=60)
     if rc != 0:
         raise RuntimeError("ubuntu-to-alpine install failed: " + (err or out)[-300:])
     with _UT_LOCK:
@@ -1231,11 +1304,11 @@ def uninstall_ubuntu_tools(iid):
     # Prefer the tool's own uninstaller; fall back to removing the files it created.
     cmd = ("if [ -x /usr/local/bin/ubuntu-to-alpine ]; then /usr/local/bin/ubuntu-to-alpine --uninstall; rc=$?; "
            "[ -x /usr/local/bin/ubuntu-to-alpine ] && rm -f /usr/local/bin/ubuntu-to-alpine; exit $rc; fi; exit 0")
-    rc, out, err = sh(["docker", "exec", cname, "sh", "-c", cmd], timeout=60)
+    rc, out, err = sh(daemon_for(cname) + ["exec", cname, "sh", "-c", cmd], timeout=60)
     if rc != 0:
         raise RuntimeError("ubuntu-to-alpine uninstall failed: " + (err or out)[-300:])
     # Clean up any leftover links that still point at the removed tool.
-    sh(["docker", "exec", cname, "sh", "-c",
+    sh(daemon_for(cname) + ["exec", cname, "sh", "-c",
         "for n in apt apt-get apt-cache apt-mark aptitude dpkg dpkg-query add-apt-repository apt-key ufw systemctl service useradd deluser addgroup delgroup update-alternatives lsb_release update-grub update-grub2 update-rc.d invoke-rc.d netplan; do "
         "[ -L /usr/bin/$n ] && [ \"$(readlink /usr/bin/$n)\" = /usr/local/bin/ubuntu-to-alpine ] && rm -f /usr/bin/$n; done; exit 0"], timeout=30)
     with _UT_LOCK:
@@ -1248,7 +1321,7 @@ def uninstall_ubuntu_tools(iid):
 
 def docker_status(cname):
     """Inspect a container and return a compact status dict (without secrets)."""
-    rc, out, _ = sh(["docker", "inspect", cname])
+    rc, out, _ = sh(daemon_for(cname) + ["inspect", cname])
     if rc != 0:
         return {"exists": False, "status": "missing"}
     try:
@@ -1273,8 +1346,22 @@ def docker_status(cname):
         "sshPort": int(labels.get("opencard.cloud.ssh_port") or 0) or None,
         "httpPort": int(labels.get("opencard.cloud.http_port") or 0) or None,
     }
+    hc = ins.get("HostConfig") or {}
+    try:
+        mem_lim = int(hc.get("Memory") or 0)
+        if mem_lim > 0:
+            res["memoryMb"] = max(64, mem_lim // (1024 * 1024))
+        nano = int(hc.get("NanoCpus") or 0)
+        if nano > 0:
+            res["ocpu"] = round(nano / 1e9, 2)
+        else:
+            cq, cp = int(hc.get("CpuQuota") or 0), int(hc.get("CpuPeriod") or 0)
+            if cq > 0 and cp > 0:
+                res["ocpu"] = round(cq / cp, 2)
+    except Exception:
+        pass
     if status == "running":
-        rc, sout, _ = sh(["docker", "stats", "--no-stream", "--format", "{{json .}}", cname], timeout=20)
+        rc, sout, _ = sh(daemon_for(cname) + ["stats", "--no-stream", "--format", "{{json .}}", cname], timeout=20)
         if rc == 0 and sout:
             try:
                 s = json.loads(sout.splitlines()[0])
@@ -1292,7 +1379,7 @@ def docker_status(cname):
                     res["pids"] = None
             except Exception:
                 pass
-        rc, dout, _ = sh(["docker", "ps", "-a", "-s", "--no-trunc", "--filter", "name=^/" + cname + "$", "--format", "{{.Size}}"])
+        rc, dout, _ = sh(daemon_for(cname) + ["ps", "-a", "-s", "--no-trunc", "--filter", "name=^/" + cname + "$", "--format", "{{.Size}}"])
         if rc == 0 and dout:
             res["diskUsedBytes"] = parse_size(dout.split()[0])
         try:
@@ -1362,20 +1449,35 @@ def create_instance(body):
     if not (1024 <= disk_mb <= 10240):
         raise ValueError("diskMb out of range")
     disk_size_opt = ("%dG" % (disk_mb // 1024)) if disk_mb % 1024 == 0 else ("%dM" % disk_mb)
+    # Storage tier: general free (1GB) instances go to the HDD pool (docker-hdd, /mnt/e/docker);
+    # promo (5GB) and special gift (10GB) instances stay on the fast SSD pool (/var/lib/docker).
+    use_hdd = disk_mb <= HDD_DISK_MAX_MB
+    dp = hdd_docker() if use_hdd else ["docker"]
+    net = HDD_NETWORK if use_hdd else NETWORK
 
     cname = container_name(iid)
     if container_exists(cname):
         raise RuntimeError("container already exists")
+    if use_hdd:
+        if not hdd_pool_ready():
+            raise RuntimeError("HDD storage pool (docker-hdd) is not available")
+        ensure_hdd_network()
+        rcI, _, _ = sh(hdd_docker() + ["image", "inspect", IMAGE], timeout=15)
+        if rcI != 0:
+            rcL, outL, errL = sh("docker save %s | docker -H %s load" % (IMAGE, HDD_DOCKER_HOST), timeout=180)
+            if rcL != 0:
+                raise RuntimeError("failed to copy image to HDD pool: " + ((errL or outL) or "")[-200:])
     # Port collision check: ss listeners + Docker published ports + a real socket bind probe.
     busy = host_busy_ports()
     for c in (ssh_port, http_port):
         if c in busy or not port_bindable_tcp(c):
             raise PortInUseError(c)
-    ensure_network()
-    cmd = [
-        "docker", "run", "-d", "--name", cname,
+    if not use_hdd:
+        ensure_network()
+    cmd = dp + [
+        "run", "-d", "--name", cname,
         "--hostname", f"{name}.{domain}",
-        "--network", NETWORK,
+        "--network", net,
         "--cpus", str(cpu),
         "--memory", f"{memory_mb}m",
         "--memory-swap", f"{memory_swap_mb}m",
@@ -1400,9 +1502,9 @@ def create_instance(body):
     if rc != 0:
         raise RuntimeError("docker run failed: " + (err or out)[-300:])
     # Set root password via stdin (never appears in process args or env)
-    rc, _, err = sh(["docker", "exec", "-i", cname, "chpasswd"], input_text=f"root:{root_pw}\n", timeout=20)
+    rc, _, err = sh(dp + ["exec", "-i", cname, "chpasswd"], input_text=f"root:{root_pw}\n", timeout=20)
     if rc != 0:
-        sh(["docker", "rm", "-f", cname])
+        sh(dp + ["rm", "-f", cname])
         raise RuntimeError("failed to set root password: " + err[-200:])
     ssh_keys = _clean_ssh_keys(body.get("sshPublicKeys") or body.get("sshKeys"))
     ssh_keys_ok = True
@@ -1423,7 +1525,7 @@ def create_instance(body):
         if not ok:
             raise RuntimeError("nginx config test failed: " + err[-200:])
     except Exception as e:  # noqa
-        sh(["docker", "rm", "-f", cname])
+        sh(dp + ["rm", "-f", cname])
         remove_nginx_conf(iid)
         with _PORTS_LOCK:
             _PORTS.pop(iid, None)
@@ -1478,7 +1580,7 @@ def start_instance(iid, bandwidth=10):
         return None
     if is_traffic_suspended(iid):
         raise InstanceSuspendedError(SUSPEND_MSG)
-    rc, out, err = sh(["docker", "start", cname], timeout=45)
+    rc, out, err = sh(daemon_for(cname) + ["start", cname], timeout=45)
     if rc != 0:
         raise RuntimeError("docker start failed: " + (err or out)[-300:])
     apply_tc(cname, bandwidth)
@@ -1493,7 +1595,7 @@ def stop_instance(iid):
     cname = container_name(iid)
     if not container_exists(cname):
         return None
-    rc, out, err = sh(["docker", "stop", "-t", "5", cname], timeout=45)
+    rc, out, err = sh(daemon_for(cname) + ["stop", "-t", "5", cname], timeout=45)
     if rc != 0:
         raise RuntimeError("docker stop failed: " + (err or out)[-300:])
     sync_port_rules(force=True)  # close forwarded ports while the instance is stopped
@@ -1506,7 +1608,7 @@ def restart_instance(iid, bandwidth=10):
         return None
     if is_traffic_suspended(iid):
         raise InstanceSuspendedError(SUSPEND_MSG)
-    rc, out, err = sh(["docker", "restart", "-t", "5", cname], timeout=60)
+    rc, out, err = sh(daemon_for(cname) + ["restart", "-t", "5", cname], timeout=60)
     if rc != 0:
         raise RuntimeError("docker restart failed: " + (err or out)[-300:])
     apply_tc(cname, bandwidth)
@@ -1521,7 +1623,7 @@ def delete_instance(iid):
     cname = container_name(iid)
     existed = container_exists(cname)
     if existed:
-        rc, out, err = sh(["docker", "rm", "-f", cname], timeout=45)
+        rc, out, err = sh(daemon_for(cname) + ["rm", "-f", cname], timeout=45)
         if rc != 0:
             raise RuntimeError("docker rm failed: " + (err or out)[-300:])
     remove_nginx_conf(iid)
@@ -1545,7 +1647,7 @@ def delete_instance(iid):
 
 
 def _container_upper_dir(cname):
-    rc, out, _ = sh(["docker", "inspect", cname, "--format", "{{.GraphDriver.Data.UpperDir}}"], timeout=15)
+    rc, out, _ = sh(daemon_for(cname) + ["inspect", cname, "--format", "{{.GraphDriver.Data.UpperDir}}"], timeout=15)
     if rc != 0:
         return None
     p = (out or "").strip()
@@ -1562,8 +1664,31 @@ def _project_id_of_path(path):
     return int(m.group(1))
 
 
-def _xfs_quota_report(projid):
-    rc, out, _ = sh(["xfs_quota", "-x", "-c", "report -p -b", "/var/lib/docker"], timeout=15)
+def _mountpoint_of(path):
+    """Return the filesystem mount point that contains `path` (xfs_quota needs the mount point)."""
+    best = "/"
+    try:
+        with open("/proc/mounts", "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) < 2:
+                    continue
+                mp = parts[1].replace("\\040", " ")
+                base = mp.rstrip("/") or "/"
+                if (path == base or path.startswith(base + "/")) and len(base) >= len(best):
+                    best = base
+    except OSError:
+        pass
+    return best
+
+
+def _storage_root_for(cname):
+    """Filesystem mount point (xfs_quota target) that holds the container's writable layer."""
+    return _mountpoint_of(HDD_DOCKER_ROOT) if daemon_for(cname) == hdd_docker() else _mountpoint_of("/var/lib/docker")
+
+
+def _xfs_quota_report(projid, root="/var/lib/docker"):
+    rc, out, _ = sh(["xfs_quota", "-x", "-c", "report -p -b", root], timeout=15)
     if rc != 0:
         return None
     for line in (out or "").splitlines():
@@ -1577,42 +1702,106 @@ def _xfs_quota_report(projid):
     return None
 
 
-def resize_instance_storage(iid, disk_mb):
-    """Grow the XFS project quota (writable layer) of an existing container in place.
-
-    Docker applies --storage-opt size as an XFS pquota project limit on the container's
-    overlay2 upper dir. Raising that limit with xfs_quota takes effect immediately for the
-    running container and is not reset by docker restart/start (verified on this host), so
-    no container recreation or data copy is needed. Shrinking is refused.
-    """
+def _container_spec(cname):
+    rc, out, _ = sh(daemon_for(cname) + ["inspect", cname, "--format",
+                                         "{{.HostConfig.Memory}} {{.HostConfig.NanoCpus}} {{.HostConfig.CpuQuota}} {{.HostConfig.CpuPeriod}} {{.HostConfig.MemorySwap}}"], timeout=15)
+    if rc != 0:
+        return None
+    parts = (out or "").split()
     try:
-        disk_mb = int(disk_mb)
+        mem_bytes, nano, cq, cp, swap = int(parts[0]), int(parts[1]), int(parts[2]), int(parts[3]), int(parts[4])
     except Exception:
-        raise ValueError("invalid diskMb")
-    if not (1024 <= disk_mb <= 10240):
-        raise ValueError("diskMb out of range (1024-10240)")
+        return None
+    return {
+        "memoryMb": int(mem_bytes // (1024 * 1024)) if mem_bytes > 0 else None,
+        "memorySwapMb": int(swap // (1024 * 1024)) if swap > 0 else None,
+        "ocpu": round(nano / 1e9, 2) if nano > 0 else (round(cq / cp, 3) if cq > 0 and cp > 0 else None),
+    }
+
+
+def resize_instance_resources(iid, disk_mb=None, memory_mb=None, ocpu=None):
+    """Grow storage (XFS pquota), RAM (cgroup memory) and CPU (cgroup quota) of an existing container in place.
+
+    - Storage: Docker applies --storage-opt size as an XFS pquota project limit on the container's
+      overlay2 upper dir; raising it with xfs_quota applies immediately and survives docker restart.
+    - RAM/CPU: docker update --memory/--memory-swap/--cpus applies live to the running cgroup.
+    No container recreation or data copy is needed. Shrinking is refused.
+    """
     cname = container_name(iid)
     if not container_exists(cname):
         return None
-    with _STORAGE_LOCK:
-        cur = _STORAGE.get(iid)
-    if cur is not None and disk_mb < int(cur):
-        raise ValueError("storage shrink is not supported")
-    upper = _container_upper_dir(cname)
-    if not upper or not os.path.isdir(upper):
-        raise RuntimeError("container writable layer not found")
-    projid = _project_id_of_path(upper)
-    size = ("%dG" % (disk_mb // 1024)) if disk_mb % 1024 == 0 else ("%dM" % disk_mb)
-    rc, out, err = sh(["xfs_quota", "-x", "-c", "limit -p bhard=%s bsoft=%s %d" % (size, size, projid), "/var/lib/docker"], timeout=20)
-    if rc != 0:
-        raise RuntimeError("xfs_quota limit failed: " + ((err or out) or "")[-200:])
-    with _STORAGE_LOCK:
-        _STORAGE[iid] = disk_mb
-    save_storage_state()
+    spec = _container_spec(cname) or {}
+    if disk_mb is not None:
+        try:
+            disk_mb = int(disk_mb)
+        except Exception:
+            raise ValueError("invalid diskMb")
+        if not (1024 <= disk_mb <= 10240):
+            raise ValueError("diskMb out of range (1024-10240)")
+    if memory_mb is not None:
+        try:
+            memory_mb = int(memory_mb)
+        except Exception:
+            raise ValueError("invalid memoryMb")
+        if not (128 <= memory_mb <= 4096):
+            raise ValueError("memoryMb out of range (128-4096)")
+        cur_mem = spec.get("memoryMb")
+        if cur_mem and memory_mb < cur_mem:
+            raise ValueError("memory shrink is not supported")
+    if ocpu is not None:
+        try:
+            ocpu = round(float(ocpu), 2)
+        except Exception:
+            raise ValueError("invalid ocpu")
+        if not (0.05 <= ocpu <= 1.0):
+            raise ValueError("ocpu out of range (0.05-1.0)")
+        cur_oc = spec.get("ocpu")
+        if cur_oc and ocpu < cur_oc - 1e-9:
+            raise ValueError("cpu shrink is not supported")
+    projid = None
+    fs_root = _storage_root_for(cname)
+    if disk_mb is not None:
+        with _STORAGE_LOCK:
+            cur_state = _STORAGE.get(iid)
+        if cur_state is not None and disk_mb < int(cur_state):
+            raise ValueError("storage shrink is not supported")
+        upper = _container_upper_dir(cname)
+        if not upper or not os.path.isdir(upper):
+            raise RuntimeError("container writable layer not found")
+        projid = _project_id_of_path(upper)
+        qrep = _xfs_quota_report(projid, fs_root)
+        if qrep and qrep.get("hardBytes") and disk_mb * 1024 * 1024 < qrep["hardBytes"]:
+            raise ValueError("storage shrink is not supported")
+        size = ("%dG" % (disk_mb // 1024)) if disk_mb % 1024 == 0 else ("%dM" % disk_mb)
+        rc, out, err = sh(["xfs_quota", "-x", "-c", "limit -p bhard=%s bsoft=%s %d" % (size, size, projid), fs_root], timeout=20)
+        qafter = _xfs_quota_report(projid, fs_root)
+        if rc != 0 or not qafter or int(qafter.get("hardBytes") or 0) < disk_mb * 1024 * 1024:
+            raise RuntimeError("xfs_quota limit failed: " + ((err or out) or "")[-200:])
+        with _STORAGE_LOCK:
+            _STORAGE[iid] = disk_mb
+        save_storage_state()
+    upd = daemon_for(cname) + ["update"]
+    upd_flags = 0
+    if memory_mb is not None:
+        upd += ["--memory", "%dm" % memory_mb, "--memory-swap", "%dm" % memory_mb]
+        upd_flags += 1
+    if ocpu is not None:
+        upd += ["--cpus", ("%g" % ocpu)]
+        upd_flags += 1
+    if upd_flags:
+        upd.append(cname)
+        rc, out, err = sh(upd, timeout=20)
+        if rc != 0:
+            raise RuntimeError("docker update failed: " + ((err or out) or "")[-200:])
     st = docker_status(cname)
-    st["diskMb"] = disk_mb
-    st["storage"] = {"projectId": projid, "diskMb": disk_mb, "quota": _xfs_quota_report(projid)}
+    if disk_mb is not None:
+        st["diskMb"] = disk_mb
+        st["storage"] = {"projectId": projid, "diskMb": disk_mb, "quota": _xfs_quota_report(projid, fs_root)}
     return st
+
+
+def resize_instance_storage(iid, disk_mb):
+    return resize_instance_resources(iid, disk_mb=disk_mb)
 
 
 def exec_command(iid, command):
@@ -1625,7 +1814,7 @@ def exec_command(iid, command):
     if not isinstance(command, str) or not command.strip() or len(command) > 4000:
         raise ValueError("invalid command")
     try:
-        p = subprocess.run(["docker", "exec", cname, "/bin/sh", "-c", command], capture_output=True, text=True, timeout=20)
+        p = subprocess.run(daemon_for(cname) + ["exec", cname, "/bin/sh", "-c", command], capture_output=True, text=True, timeout=20)
         out, err, rc = p.stdout or "", p.stderr or "", p.returncode
     except subprocess.TimeoutExpired as e:
         out = (e.stdout or "") if isinstance(e.stdout, str) else ""
@@ -1648,7 +1837,7 @@ def container_logs(iid, tail=100):
     if not container_exists(cname):
         return None
     try:
-        p = subprocess.run(["docker", "logs", "--tail", str(tail), "--timestamps", cname],
+        p = subprocess.run(daemon_for(cname) + ["logs", "--tail", str(tail), "--timestamps", cname],
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
         txt = (p.stdout or b"").decode("utf-8", "replace")
     except subprocess.TimeoutExpired:
@@ -1667,7 +1856,7 @@ def reset_root_password(iid, root_pw):
         raise RuntimeError("instance is not running")
     if not isinstance(root_pw, str) or not (8 <= len(root_pw) <= 128) or not re.match(r"^[A-Za-z0-9!@#%^&*_.+-]+$", root_pw):
         raise ValueError("invalid rootPassword")
-    rc, _, err = sh(["docker", "exec", "-i", cname, "chpasswd"], input_text=f"root:{root_pw}\n", timeout=20)
+    rc, _, err = sh(daemon_for(cname) + ["exec", "-i", cname, "chpasswd"], input_text=f"root:{root_pw}\n", timeout=20)
     if rc != 0:
         raise RuntimeError("failed to set root password: " + err[-200:])
     return {"ok": True}
@@ -1703,7 +1892,7 @@ def _clean_ssh_keys(keys):
 def _write_authorized_keys(cname, keys):
     content = ("\n".join(keys) + "\n") if keys else ""
     return sh(
-        ["docker", "exec", "-i", cname, "/bin/sh", "-c",
+        daemon_for(cname) + ["exec", "-i", cname, "/bin/sh", "-c",
          "mkdir -p /root/.ssh && chmod 700 /root/.ssh && cat > /root/.ssh/authorized_keys && "
          "chmod 600 /root/.ssh/authorized_keys && chown -R root:root /root/.ssh"],
         input_text=content, timeout=20
@@ -1770,12 +1959,17 @@ class Handler(BaseHTTPRequestHandler):
         p = urlparse(self.path).path.rstrip("/") or "/"
         if p == "/health":
             rc, out, _ = sh(["docker", "info", "--format", "{{.ServerVersion}}"], timeout=10)
+            rcH, outH, _ = sh(hdd_docker() + ["info", "--format", "{{.ServerVersion}}"], timeout=10)
             rc2, addrs, _ = sh(["ip", "-4", "-o", "addr", "show", "dev", "warp"])
             rc3, names, _ = sh(["docker", "ps", "-a", "--filter", "label=opencard.cloud.instance", "--format", "{{.Names}}"])
+            rc4, names_h, _ = sh(hdd_docker() + ["ps", "-a", "--filter", "label=opencard.cloud.instance", "--format", "{{.Names}}"])
             return self._send(200, {
                 "ok": True, "service": "opencard-cloud-agent", "docker": rc == 0,
                 "dockerVersion": out if rc == 0 else None,
-                "containers": len([x for x in names.splitlines() if x.strip()]),
+                "containers": len([x for x in names.splitlines() if x.strip()]) + (len([x for x in names_h.splitlines() if x.strip()]) if rc4 == 0 else 0),
+                "hddPool": {"ok": rcH == 0, "dockerVersion": outH if rcH == 0 else None,
+                            "dataRoot": HDD_DOCKER_ROOT, "network": HDD_NETWORK,
+                            "containers": len([x for x in names_h.splitlines() if x.strip()]) if rc4 == 0 else None},
                 "warp": {"up": rc2 == 0 and "inet" in addrs},
                 "trafficMonitor": dict(_MONITOR_INFO),
                 "portRules": sum(len(v) for v in _PORTS.values()),
@@ -1786,8 +1980,15 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/instances":
             rc, out, _ = sh(["docker", "ps", "-a", "--filter", "label=opencard.cloud.instance",
                              "--format", '{{.Label "opencard.cloud.instance"}}'])
+            rcH, outH, _ = sh(hdd_docker() + ["ps", "-a", "--filter", "label=opencard.cloud.instance",
+                                              "--format", '{{.Label "opencard.cloud.instance"}}'])
+            ids = []
+            for line in (out if rc == 0 else "").splitlines() + (outH if rcH == 0 else "").splitlines():
+                x = line.strip()
+                if x and x not in ids:
+                    ids.append(x)
             items = []
-            for iid in [x.strip() for x in out.splitlines() if x.strip()]:
+            for iid in ids:
                 items.append(docker_status(container_name(iid)))
             return self._send(200, {"instances": items})
         m = re.match(r"^/instances/([a-z0-9]+)/status$", p)
@@ -1974,6 +2175,19 @@ class Handler(BaseHTTPRequestHandler):
                 if res is None:
                     return self._send(404, {"error": "instance not found"})
                 return self._send(201, dict(res, ok=True))
+            m = re.match(r"^/instances/([a-z0-9]+)/resources$", p)
+            if m:
+                iid = m.group(1)
+                if not ID_RE.match(iid):
+                    return self._send(400, {"error": "invalid id"})
+                body = self._body()
+                try:
+                    res = resize_instance_resources(iid, disk_mb=body.get("diskMb"), memory_mb=body.get("memoryMb"), ocpu=body.get("ocpu"))
+                except RuntimeError as e:
+                    return self._send(409, {"error": str(e)})
+                if res is None:
+                    return self._send(404, {"error": "instance not found"})
+                return self._send(200, res)
             m = re.match(r"^/instances/([a-z0-9]+)/storage$", p)
             if m:
                 iid = m.group(1)

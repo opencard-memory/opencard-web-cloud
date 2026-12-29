@@ -1,0 +1,30 @@
+[Unit]
+Description=Docker HDD-pool daemon (OpenCard Web Cloud general instances on /mnt/e)
+Documentation=https://docs.docker.com
+After=network-online.target local-fs.target
+Wants=network-online.target
+RequiresMountsFor=/mnt/e/docker
+
+[Service]
+Type=notify
+# Separate socket/data-root/exec-root so the default docker daemon keeps /var/lib/docker
+# (XFS loopback on the SSD) for promo/gift instances, while general free (1GB) instances
+# get their writable layer from the XFS pquota filesystem on the 1TB HDD (/mnt/e/docker).
+# iptables is off for this daemon; port publishing uses docker-proxy and the host rules
+# are managed by /usr/local/sbin/opencard-cloud-netfilter.sh (br-cloud-hdd, 172.31.251.0/24).
+ExecStart=/usr/bin/dockerd -H unix:///var/run/docker-hdd.sock --data-root=/mnt/e/docker --exec-root=/run/docker-hdd --pidfile=/run/docker-hdd.pid --bridge=none --iptables=false --ip6tables=false --userland-proxy=true
+ExecReload=/bin/kill -s HUP $MAINPID
+TimeoutStartSec=0
+Restart=always
+StartLimitBurst=3
+StartLimitInterval=60s
+LimitNOFILE=infinity
+LimitNPROC=infinity
+LimitCORE=infinity
+TasksMax=infinity
+Delegate=yes
+KillMode=process
+OOMScoreAdjust=-500
+
+[Install]
+WantedBy=multi-user.target
