@@ -70,6 +70,10 @@ NAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,18}[a-z0-9]$")
 DOMAIN_RE = re.compile(r"^[a-z0-9.-]+\.[a-z]{2,}$")
 
 # ---------------- Traffic / abuse monitoring ----------------
+# Bandwidth/relay monitoring is name-agnostic: it catches a renamed xray/sing-box binary
+# purely from network rate + traffic-pattern (TX / bidirectional / veth byte counters).
+# A pure RX download burst (apk add / git clone / npm install: RX spikes, TX stays tiny,
+# then ends) never matches any bandwidth rule below.
 MONITOR_INTERVAL = max(5, int(os.environ.get("AGENT_MONITOR_INTERVAL", "30")))
 STATE_FILE = os.environ.get("AGENT_STATE_FILE", "/opt/opencard-cloud-agent/traffic-state.json")
 TRAFFIC_CPU_WARN_PCT = float(os.environ.get("AGENT_TRAFFIC_CPU_WARN_PCT", "80"))
@@ -80,10 +84,39 @@ TRAFFIC_NET_WARN_MBPS = float(os.environ.get("AGENT_TRAFFIC_NET_WARN_MBPS", "7.0
 TRAFFIC_NET_SUSPEND_MBPS = float(os.environ.get("AGENT_TRAFFIC_NET_SUSPEND_MBPS", "8.5"))
 TRAFFIC_NET_WARN_STREAK = max(1, int(os.environ.get("AGENT_TRAFFIC_NET_WARN_STREAK", "2")))
 TRAFFIC_NET_SUSPEND_STREAK = max(1, int(os.environ.get("AGENT_TRAFFIC_NET_SUSPEND_STREAK", "3")))
+# Near-cap net rule only counts when there is real upload/relay participation (TX >= this),
+# so a pure RX download burst at full speed never trips net_high / net_sustained.
+TRAFFIC_NET_TX_MIN_MBPS = float(os.environ.get("AGENT_TRAFFIC_NET_TX_MIN_MBPS", "1.0"))
+# Sustained TX: proxy relays send to clients/targets continuously. 30s samples:
+# warn >=1.5 Mbps x2 (60s), suspend >=2.5 Mbps x4 (120s).
+TRAFFIC_TX_WARN_MBPS = float(os.environ.get("AGENT_TRAFFIC_TX_WARN_MBPS", "1.5"))
+TRAFFIC_TX_SUSPEND_MBPS = float(os.environ.get("AGENT_TRAFFIC_TX_SUSPEND_MBPS", "2.5"))
+TRAFFIC_TX_WARN_STREAK = max(1, int(os.environ.get("AGENT_TRAFFIC_TX_WARN_STREAK", "2")))
+TRAFFIC_TX_SUSPEND_STREAK = max(1, int(os.environ.get("AGENT_TRAFFIC_TX_SUSPEND_STREAK", "4")))
+# Bidirectional relay: RX and TX both high and roughly symmetric (classic proxy relay).
+# warn both >=1.0 Mbps x2 (60s), suspend both >=1.5 Mbps x3 (90s).
+TRAFFIC_RELAY_WARN_MBPS = float(os.environ.get("AGENT_TRAFFIC_RELAY_WARN_MBPS", "1.0"))
+TRAFFIC_RELAY_SUSPEND_MBPS = float(os.environ.get("AGENT_TRAFFIC_RELAY_SUSPEND_MBPS", "1.5"))
+TRAFFIC_RELAY_MIN_RATIO = float(os.environ.get("AGENT_TRAFFIC_RELAY_MIN_RATIO", "0.35"))
+TRAFFIC_RELAY_WARN_STREAK = max(1, int(os.environ.get("AGENT_TRAFFIC_RELAY_WARN_STREAK", "2")))
+TRAFFIC_RELAY_SUSPEND_STREAK = max(1, int(os.environ.get("AGENT_TRAFFIC_RELAY_SUSPEND_STREAK", "3")))
+# Sliding-window cumulative traffic (last 60 min) from the container veth byte counters that
+# Docker stats reports as NetIO. Catches a slow steady relay (e.g. 3-5 Mbps kept low/uneven)
+# that slips under the short streaks. Requires a meaningful TX share, so a pure RX download
+# (TX tiny) is never suspended for volume alone.
+TRAFFIC_WINDOW_SEC = max(300, int(os.environ.get("AGENT_TRAFFIC_WINDOW_SEC", "3600")))
+TRAFFIC_WINDOW_BUCKET_SEC = max(30, int(os.environ.get("AGENT_TRAFFIC_WINDOW_BUCKET_SEC", "300")))
+TRAFFIC_HOURLY_WARN_MB = float(os.environ.get("AGENT_TRAFFIC_HOURLY_WARN_MB", "800"))
+TRAFFIC_HOURLY_SUSPEND_MB = float(os.environ.get("AGENT_TRAFFIC_HOURLY_SUSPEND_MB", "1500"))
+TRAFFIC_HOURLY_TX_WARN_MB = float(os.environ.get("AGENT_TRAFFIC_HOURLY_TX_WARN_MB", "150"))
+TRAFFIC_HOURLY_TX_SUSPEND_MB = float(os.environ.get("AGENT_TRAFFIC_HOURLY_TX_SUSPEND_MB", "300"))
 TRAFFIC_CONN_WARN = max(1, int(os.environ.get("AGENT_TRAFFIC_CONN_WARN", "35")))
 TRAFFIC_CONN_SUSPEND = max(1, int(os.environ.get("AGENT_TRAFFIC_CONN_SUSPEND", "100")))
 TRAFFIC_CONN_WARN_STREAK = max(1, int(os.environ.get("AGENT_TRAFFIC_CONN_WARN_STREAK", "2")))
 TRAFFIC_CONN_SUSPEND_STREAK = max(1, int(os.environ.get("AGENT_TRAFFIC_CONN_SUSPEND_STREAK", "3")))
+TRAFFIC_STREAK_KEYS = ("cpu", "net", "conn", "tx", "relay")
+# Flags that mean bandwidth/relay abuse (mapped to abuse_bandwidth by dc01 cloud-enforcement.js).
+BANDWIDTH_FLAGS = ("tx_sustained", "relay_bidir", "hourly_traffic", "net_sustained")
 SUSPEND_MSG = "트래픽·이용 정책 위반(악용 의심)으로 자동 중지된 인스턴스예요. 이의가 있으면 flags@opencard.uk 로 문의해 주세요."
 # Proxy/VPN/tunnel engine process basenames detected from `docker top` on the host.
 # Intentionally EXACT names only: normal web/app/tunnel tools such as cloudflared, nginx,
@@ -151,13 +184,36 @@ def iso_now():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+def _default_streaks():
+    return {k: 0 for k in TRAFFIC_STREAK_KEYS}
+
+
+def _normalize_traffic(e):
+    """Fill fields added by newer agent versions on entries loaded from an older state file."""
+    st = e.get("streaks")
+    if not isinstance(st, dict):
+        st = {}
+    for k in TRAFFIC_STREAK_KEYS:
+        if not isinstance(st.get(k), int):
+            st[k] = 0
+    e["streaks"] = st
+    if not isinstance(e.get("window"), list):
+        e["window"] = []
+    for k in ("hourRxBytes", "hourTxBytes"):
+        if not isinstance(e.get(k), int):
+            e[k] = 0
+    if not isinstance(e.get("proxyProcesses"), list):
+        e["proxyProcesses"] = []
+    return e
+
+
 def _default_traffic():
     return {
         "status": "normal", "reason": "", "flags": [], "suspendedAt": None, "warningAt": None,
         "updatedAt": iso_now(), "rxBytes": None, "txBytes": None, "rxMbps": 0.0, "txMbps": 0.0,
         "connections": 0, "cpuPct": None, "cpuQuotaPct": None, "memBytes": None, "samples": 0,
-        "proxyProcesses": [],
-        "streaks": {"cpu": 0, "net": 0, "conn": 0}, "_ts": None,
+        "proxyProcesses": [], "hourRxBytes": 0, "hourTxBytes": 0, "window": [],
+        "streaks": _default_streaks(), "_ts": None,
     }
 
 
@@ -167,8 +223,7 @@ def traffic_ensure(iid):
         if not e:
             e = _default_traffic()
             _TRAFFIC[iid] = e
-        if not isinstance(e.get("streaks"), dict):
-            e["streaks"] = {"cpu": 0, "net": 0, "conn": 0}
+        _normalize_traffic(e)
         return e
 
 
@@ -180,7 +235,8 @@ def traffic_public(iid):
         return {k: e.get(k) for k in (
             "status", "reason", "flags", "suspendedAt", "warningAt", "updatedAt",
             "rxBytes", "txBytes", "rxMbps", "txMbps", "connections", "cpuPct",
-            "cpuQuotaPct", "memBytes", "samples", "proxyProcesses")}
+            "cpuQuotaPct", "memBytes", "samples", "proxyProcesses",
+            "hourRxBytes", "hourTxBytes")}
 
 
 def traffic_status(iid):
@@ -203,10 +259,7 @@ def load_traffic_state():
                     if isinstance(e, dict) and ID_RE.match(str(iid)):
                         d = _default_traffic()
                         d.update(e)
-                        if not isinstance(d.get("streaks"), dict):
-                            d["streaks"] = {"cpu": 0, "net": 0, "conn": 0}
-                        if not isinstance(d.get("proxyProcesses"), list):
-                            d["proxyProcesses"] = []
+                        _normalize_traffic(d)
                         d["_ts"] = None  # reset rate baseline after agent restart
                         _TRAFFIC[str(iid)] = d
     except FileNotFoundError:
@@ -305,6 +358,170 @@ def container_outbound_connections(cname, pid=None):
     return count
 
 
+def _window_add(e, now, rx_delta, tx_delta):
+    """Add this sample's byte deltas to 5-minute aggregate buckets (veth byte counters)."""
+    w = e.get("window")
+    if not isinstance(w, list):
+        w = []
+    bucket = int(now // TRAFFIC_WINDOW_BUCKET_SEC) * TRAFFIC_WINDOW_BUCKET_SEC
+    rx_delta = max(0, int(rx_delta))
+    tx_delta = max(0, int(tx_delta))
+    if w and isinstance(w[-1], list) and len(w[-1]) >= 3 and int(w[-1][0]) == bucket:
+        w[-1][1] = int(w[-1][1]) + rx_delta
+        w[-1][2] = int(w[-1][2]) + tx_delta
+    else:
+        w.append([bucket, rx_delta, tx_delta])
+    cutoff = now - TRAFFIC_WINDOW_SEC - TRAFFIC_WINDOW_BUCKET_SEC
+    w = [b for b in w if isinstance(b, list) and len(b) >= 3 and int(b[0]) >= cutoff][-24:]
+    e["window"] = w
+    return w
+
+
+def window_hour_totals(e, now):
+    """Sum of RX/TX bytes over the sliding window (last TRAFFIC_WINDOW_SEC, default 60 min)."""
+    w = e.get("window") if isinstance(e.get("window"), list) else []
+    lo = now - TRAFFIC_WINDOW_SEC
+    rx = tx = 0
+    for b in w:
+        if isinstance(b, list) and len(b) >= 3 and int(b[0]) + TRAFFIC_WINDOW_BUCKET_SEC >= lo:
+            rx += max(0, int(b[1]))
+            tx += max(0, int(b[2]))
+    return rx, tx
+
+
+def evaluate_traffic_sample(e, now, rx_mbps, tx_mbps, cpu_quota_pct, conns, rx_delta=0, tx_delta=0):
+    """Apply traffic/abuse rules to one monitor sample (pure logic, no docker calls).
+
+    Updates e['streaks'], e['window'], e['hourRxBytes'], e['hourTxBytes'] and returns
+    (suspend_flags, suspend_reasons, warn_flags, warn_reasons).
+
+    With the default 30s interval:
+      - sustained TX:  warn >=1.5 Mbps x2 (60s), suspend >=2.5 Mbps x4 (120s)
+      - bidirectional relay (RX & TX roughly symmetric):
+                       warn both >=1.0 Mbps x2 (60s), suspend both >=1.5 Mbps x3 (90s)
+      - near-cap net:  warn >=7.0 Mbps x2, suspend >=8.5 Mbps x3, only when TX >=1.0 Mbps
+      - last-60min cumulative (veth counters): warn >=800MB & TX>=150MB,
+                       suspend >=1500MB & TX>=300MB
+      - CPU (80%/92%) and outbound TCP (35/100) streaks as before.
+    A pure RX download burst (apk add / git clone / npm install) has TX far below every
+    TX/relay threshold and never reaches the hourly TX share, so it passes cleanly.
+    """
+    _normalize_traffic(e)
+    streaks = e["streaks"]
+    suspend_flags, suspend_reasons = [], []
+    warn_flags, warn_reasons = [], []
+
+    net_mbps = max(rx_mbps, tx_mbps)
+    tx_active = tx_mbps >= TRAFFIC_NET_TX_MIN_MBPS
+    low_dir, high_dir = (rx_mbps, tx_mbps) if rx_mbps <= tx_mbps else (tx_mbps, rx_mbps)
+    relay_like = (high_dir > 0 and low_dir >= TRAFFIC_RELAY_WARN_MBPS
+                  and (low_dir / high_dir) >= TRAFFIC_RELAY_MIN_RATIO)
+
+    streaks["cpu"] = streaks["cpu"] + 1 if cpu_quota_pct >= TRAFFIC_CPU_WARN_PCT else 0
+    streaks["net"] = streaks["net"] + 1 if (net_mbps >= TRAFFIC_NET_WARN_MBPS and tx_active) else 0
+    streaks["conn"] = streaks["conn"] + 1 if conns >= TRAFFIC_CONN_WARN else 0
+    if tx_mbps >= TRAFFIC_TX_WARN_MBPS:
+        streaks["tx"] = streaks["tx"] + 1
+        e["_txStreakSum"] = float(e.get("_txStreakSum") or 0.0) + tx_mbps
+    else:
+        streaks["tx"] = 0
+        e["_txStreakSum"] = 0.0
+    if relay_like:
+        streaks["relay"] = streaks["relay"] + 1
+        e["_relayStreakSum"] = float(e.get("_relayStreakSum") or 0.0) + low_dir
+    else:
+        streaks["relay"] = 0
+        e["_relayStreakSum"] = 0.0
+    # Average over the current streak so normal jitter around the threshold still counts.
+    tx_avg = (e["_txStreakSum"] / streaks["tx"]) if streaks["tx"] else tx_mbps
+    relay_avg = (e["_relayStreakSum"] / streaks["relay"]) if streaks["relay"] else low_dir
+
+    if cpu_quota_pct >= TRAFFIC_CPU_SUSPEND_PCT and streaks["cpu"] >= TRAFFIC_CPU_SUSPEND_STREAK:
+        suspend_flags.append("cpu_sustained")
+        suspend_reasons.append("지속적인 CPU 과부하: 할당량의 %.1f%% (기준 %.0f%%) %d회 연속 — 채굴·매크로 의심" % (cpu_quota_pct, TRAFFIC_CPU_SUSPEND_PCT, streaks["cpu"]))
+    elif streaks["cpu"] >= TRAFFIC_CPU_WARN_STREAK:
+        warn_flags.append("cpu_high")
+        warn_reasons.append("CPU 사용률 높음: 할당량의 %.1f%% %d회 연속" % (cpu_quota_pct, streaks["cpu"]))
+
+    if net_mbps >= TRAFFIC_NET_SUSPEND_MBPS and tx_active and streaks["net"] >= TRAFFIC_NET_SUSPEND_STREAK:
+        suspend_flags.append("net_sustained")
+        suspend_reasons.append("대역폭 한계 근접 지속: %.2f Mbps %d회 연속 (수신 %.2f · 송신 %.2f Mbps) — 트래픽 남용·프록시 의심" % (net_mbps, streaks["net"], rx_mbps, tx_mbps))
+    elif net_mbps >= TRAFFIC_NET_WARN_MBPS and tx_active and streaks["net"] >= TRAFFIC_NET_WARN_STREAK:
+        warn_flags.append("net_high")
+        warn_reasons.append("네트워크 사용량 급증: %.2f Mbps %d회 연속" % (net_mbps, streaks["net"]))
+
+    if streaks["tx"] >= TRAFFIC_TX_SUSPEND_STREAK and (tx_mbps >= TRAFFIC_TX_SUSPEND_MBPS or tx_avg >= TRAFFIC_TX_SUSPEND_MBPS):
+        suspend_flags.append("tx_sustained")
+        suspend_reasons.append("지속적인 과다 송신(TX) 대역폭: %.2f Mbps (연속 평균 %.2f Mbps · 기준 %.1f Mbps) %d회 연속 — 업로드·프록시 릴레이 의심" % (tx_mbps, tx_avg, TRAFFIC_TX_SUSPEND_MBPS, streaks["tx"]))
+    elif tx_mbps >= TRAFFIC_TX_WARN_MBPS and streaks["tx"] >= TRAFFIC_TX_WARN_STREAK:
+        warn_flags.append("tx_high")
+        warn_reasons.append("송신(TX) 대역폭 높음: %.2f Mbps %d회 연속" % (tx_mbps, streaks["tx"]))
+
+    if streaks["relay"] >= TRAFFIC_RELAY_SUSPEND_STREAK and (low_dir >= TRAFFIC_RELAY_SUSPEND_MBPS or relay_avg >= TRAFFIC_RELAY_SUSPEND_MBPS):
+        suspend_flags.append("relay_bidir")
+        suspend_reasons.append("양방향 중계(릴레이) 트래픽 감지: 수신 %.2f Mbps · 송신 %.2f Mbps (양방향 연속 평균 %.2f Mbps · 기준 %.1f Mbps) %d회 연속 — 프록시 릴레이 의심" % (rx_mbps, tx_mbps, relay_avg, TRAFFIC_RELAY_SUSPEND_MBPS, streaks["relay"]))
+    elif relay_like and streaks["relay"] >= TRAFFIC_RELAY_WARN_STREAK:
+        warn_flags.append("relay_suspect")
+        warn_reasons.append("양방향 트래픽 패턴 감지: 수신 %.2f Mbps · 송신 %.2f Mbps %d회 연속 — 중계 의심" % (rx_mbps, tx_mbps, streaks["relay"]))
+
+    if conns >= TRAFFIC_CONN_SUSPEND and streaks["conn"] >= TRAFFIC_CONN_SUSPEND_STREAK:
+        suspend_flags.append("conn_burst")
+        suspend_reasons.append("아웃바운드 TCP 연결 급증: %d개 (기준 %d개) %d회 연속 — 포트스캔·스팸·봇 의심" % (conns, TRAFFIC_CONN_SUSPEND, streaks["conn"]))
+    elif streaks["conn"] >= TRAFFIC_CONN_WARN_STREAK:
+        warn_flags.append("conn_high")
+        warn_reasons.append("아웃바운드 TCP 연결 증가: %d개 %d회 연속" % (conns, streaks["conn"]))
+
+    # Sliding 60-minute cumulative traffic from veth byte counters.
+    _window_add(e, now, rx_delta, tx_delta)
+    hour_rx, hour_tx = window_hour_totals(e, now)
+    e["hourRxBytes"] = int(hour_rx)
+    e["hourTxBytes"] = int(hour_tx)
+    hour_total_mb = (hour_rx + hour_tx) / 1e6
+    hour_tx_mb = hour_tx / 1e6
+    if hour_total_mb >= TRAFFIC_HOURLY_SUSPEND_MB and hour_tx_mb >= TRAFFIC_HOURLY_TX_SUSPEND_MB:
+        suspend_flags.append("hourly_traffic")
+        suspend_reasons.append("시간당 누적 트래픽 과다: 최근 60분 수신 %.0f MB · 송신 %.0f MB (합계 %.0f MB, 기준 %.0f MB · 송신 %.0f MB) — 지속 프록시 중계 의심" % (
+            hour_rx / 1e6, hour_tx_mb, hour_total_mb, TRAFFIC_HOURLY_SUSPEND_MB, TRAFFIC_HOURLY_TX_SUSPEND_MB))
+    elif hour_total_mb >= TRAFFIC_HOURLY_WARN_MB and hour_tx_mb >= TRAFFIC_HOURLY_TX_WARN_MB:
+        warn_flags.append("hourly_high")
+        warn_reasons.append("시간당 누적 트래픽 증가: 최근 60분 수신 %.0f MB · 송신 %.0f MB (합계 %.0f MB)" % (
+            hour_rx / 1e6, hour_tx_mb, hour_total_mb))
+
+    return suspend_flags, suspend_reasons, warn_flags, warn_reasons
+
+
+def apply_traffic_verdict(e, suspend_flags, suspend_reasons, warn_flags, warn_reasons, now_iso):
+    """Apply evaluated flags to a traffic-state entry.
+
+    Returns 'suspend', 'warn', 'recover' or None (no status change). A suspended instance
+    stays suspended until an operator runs clear-flag.
+    """
+    if e.get("status") == "suspended":
+        return None
+    if suspend_flags:
+        e["status"] = "suspended"
+        e["flags"] = list(suspend_flags)
+        e["reason"] = "; ".join(suspend_reasons)
+        e["suspendedAt"] = now_iso
+        e["warningAt"] = e.get("warningAt") or now_iso
+        return "suspend"
+    if warn_flags:
+        was = e.get("status")
+        e["status"] = "warning"
+        e["flags"] = list(warn_flags)
+        e["reason"] = "; ".join(warn_reasons)
+        if was != "warning":
+            e["warningAt"] = now_iso
+            return "warn"
+        return None
+    was_warn = e.get("status") == "warning"
+    e["status"] = "normal"
+    e["flags"] = []
+    e["reason"] = ""
+    e["warningAt"] = None
+    return "recover" if was_warn else None
+
+
 def stop_container_for_abuse(cname):
     rc, out, err = sh(daemon_for(cname) + ["stop", "-t", "5", cname], timeout=45)
     if rc != 0:
@@ -326,7 +543,12 @@ def clear_traffic_flag(iid):
         e["suspendedAt"] = None
         e["warningAt"] = None
         e["proxyProcesses"] = []
-        e["streaks"] = {"cpu": 0, "net": 0, "conn": 0}
+        e["streaks"] = _default_streaks()
+        e["window"] = []
+        e["hourRxBytes"] = 0
+        e["hourTxBytes"] = 0
+        e["_txStreakSum"] = 0.0
+        e["_relayStreakSum"] = 0.0
         e["updatedAt"] = iso_now()
         e["_ts"] = None
     save_traffic_state()
@@ -399,11 +621,14 @@ def monitor_once():
                 rx, tx = parse_io(st[2])
                 prev_ts = e.get("_ts")
                 rx_mbps = tx_mbps = 0.0
+                rx_delta = tx_delta = 0
                 if prev_ts and rx is not None and tx is not None and e.get("rxBytes") is not None and now > prev_ts:
                     dt = now - prev_ts
                     if 0 < dt <= max(300, MONITOR_INTERVAL * 6):
-                        rx_mbps = max(0.0, (rx - e["rxBytes"]) * 8 / dt / 1e6)
-                        tx_mbps = max(0.0, (tx - e.get("txBytes", 0)) * 8 / dt / 1e6)
+                        rx_delta = max(0, rx - e["rxBytes"])
+                        tx_delta = max(0, tx - e.get("txBytes", 0))
+                        rx_mbps = rx_delta * 8 / dt / 1e6
+                        tx_mbps = tx_delta * 8 / dt / 1e6
                 e["_ts"] = now
                 conns = container_outbound_connections(cname)
                 if conns is None:
@@ -418,55 +643,22 @@ def monitor_once():
                 e["connections"] = conns
                 e["samples"] = int(e.get("samples") or 0) + 1
 
-                streaks = e["streaks"]
-                net_mbps = max(rx_mbps, tx_mbps)
-                streaks["cpu"] = int(streaks.get("cpu", 0)) + 1 if cpu_quota_pct >= TRAFFIC_CPU_WARN_PCT else 0
-                streaks["net"] = int(streaks.get("net", 0)) + 1 if net_mbps >= TRAFFIC_NET_WARN_MBPS else 0
-                streaks["conn"] = int(streaks.get("conn", 0)) + 1 if conns >= TRAFFIC_CONN_WARN else 0
-
-                if cpu_quota_pct >= TRAFFIC_CPU_SUSPEND_PCT and streaks["cpu"] >= TRAFFIC_CPU_SUSPEND_STREAK:
-                    suspend_flags.append("cpu_sustained")
-                    suspend_reasons.append("지속적인 CPU 과부하: 할당량의 %.1f%% (기준 %.0f%%) %d회 연속 — 채굴·매크로 의심" % (cpu_quota_pct, TRAFFIC_CPU_SUSPEND_PCT, streaks["cpu"]))
-                elif streaks["cpu"] >= TRAFFIC_CPU_WARN_STREAK:
-                    warn_flags.append("cpu_high")
-                    warn_reasons.append("CPU 사용률 높음: 할당량의 %.1f%% %d회 연속" % (cpu_quota_pct, streaks["cpu"]))
-                if net_mbps >= TRAFFIC_NET_SUSPEND_MBPS and streaks["net"] >= TRAFFIC_NET_SUSPEND_STREAK:
-                    suspend_flags.append("net_sustained")
-                    suspend_reasons.append("대역폭 한계 근접 지속: %.2f Mbps %d회 연속 — 트래픽 남용·프록시 의심" % (net_mbps, streaks["net"]))
-                elif streaks["net"] >= TRAFFIC_NET_WARN_STREAK:
-                    warn_flags.append("net_high")
-                    warn_reasons.append("네트워크 사용량 급증: %.2f Mbps %d회 연속" % (net_mbps, streaks["net"]))
-                if conns >= TRAFFIC_CONN_SUSPEND and streaks["conn"] >= TRAFFIC_CONN_SUSPEND_STREAK:
-                    suspend_flags.append("conn_burst")
-                    suspend_reasons.append("아웃바운드 TCP 연결 급증: %d개 (기준 %d개) %d회 연속 — 포트스캔·스팸·봇 의심" % (conns, TRAFFIC_CONN_SUSPEND, streaks["conn"]))
-                elif streaks["conn"] >= TRAFFIC_CONN_WARN_STREAK:
-                    warn_flags.append("conn_high")
-                    warn_reasons.append("아웃바운드 TCP 연결 증가: %d개 %d회 연속" % (conns, streaks["conn"]))
+                s_flags, s_reasons, w_flags, w_reasons = evaluate_traffic_sample(
+                    e, now, rx_mbps, tx_mbps, cpu_quota_pct, conns, rx_delta, tx_delta)
+                suspend_flags.extend(s_flags)
+                suspend_reasons.extend(s_reasons)
+                warn_flags.extend(w_flags)
+                warn_reasons.extend(w_reasons)
             e["updatedAt"] = now_iso
 
-            if e.get("status") != "suspended":
-                if suspend_flags:
-                    e["status"] = "suspended"
-                    e["flags"] = suspend_flags
-                    e["reason"] = "; ".join(suspend_reasons)
-                    e["suspendedAt"] = now_iso
-                    e["warningAt"] = e.get("warningAt") or now_iso
-                    sys.stderr.write("[traffic] SUSPEND %s (%s): %s\n" % (iid, cname, e["reason"]))
-                    stop_container_for_abuse(cname)
-                elif warn_flags:
-                    if e.get("status") != "warning":
-                        e["warningAt"] = now_iso
-                        sys.stderr.write("[traffic] WARNING %s (%s): %s\n" % (iid, cname, "; ".join(warn_reasons)))
-                    e["status"] = "warning"
-                    e["flags"] = warn_flags
-                    e["reason"] = "; ".join(warn_reasons)
-                else:
-                    if e.get("status") == "warning":
-                        sys.stderr.write("[traffic] RECOVERED %s\n" % iid)
-                    e["status"] = "normal"
-                    e["flags"] = []
-                    e["reason"] = ""
-                    e["warningAt"] = None
+            act = apply_traffic_verdict(e, suspend_flags, suspend_reasons, warn_flags, warn_reasons, now_iso)
+            if act == "suspend":
+                sys.stderr.write("[traffic] SUSPEND %s (%s): %s\n" % (iid, cname, e["reason"]))
+                stop_container_for_abuse(cname)
+            elif act == "warn":
+                sys.stderr.write("[traffic] WARNING %s (%s): %s\n" % (iid, cname, e["reason"]))
+            elif act == "recover":
+                sys.stderr.write("[traffic] RECOVERED %s\n" % iid)
         except Exception as ex:  # noqa
             sys.stderr.write("[traffic] monitor error for %s: %s\n" % (iid, ex))
             traceback.print_exc()
@@ -508,9 +700,13 @@ def monitor_once():
 
 
 def monitor_loop():
-    sys.stderr.write("[traffic] monitor started (interval=%ds, thresholds cpu>%s%%/%s x%s suspend, net>%s Mbps x%s suspend, conn>%s x%s suspend, proxy-process exact)\n" % (
+    sys.stderr.write("[traffic] monitor started (interval=%ds, thresholds cpu>%s%%/%s x%s suspend, net>%s Mbps x%s suspend (TX>=%s), tx>%s/%s Mbps x%s suspend, bidir>%s/%s Mbps x%s suspend, hourly>%s MB & tx>%s MB suspend, conn>%s x%s suspend, proxy-process exact)\n" % (
         MONITOR_INTERVAL, TRAFFIC_CPU_WARN_PCT, TRAFFIC_CPU_SUSPEND_PCT, TRAFFIC_CPU_SUSPEND_STREAK,
-        TRAFFIC_NET_SUSPEND_MBPS, TRAFFIC_NET_SUSPEND_STREAK, TRAFFIC_CONN_SUSPEND, TRAFFIC_CONN_SUSPEND_STREAK))
+        TRAFFIC_NET_SUSPEND_MBPS, TRAFFIC_NET_SUSPEND_STREAK, TRAFFIC_NET_TX_MIN_MBPS,
+        TRAFFIC_TX_WARN_MBPS, TRAFFIC_TX_SUSPEND_MBPS, TRAFFIC_TX_SUSPEND_STREAK,
+        TRAFFIC_RELAY_WARN_MBPS, TRAFFIC_RELAY_SUSPEND_MBPS, TRAFFIC_RELAY_SUSPEND_STREAK,
+        TRAFFIC_HOURLY_SUSPEND_MB, TRAFFIC_HOURLY_TX_SUSPEND_MB,
+        TRAFFIC_CONN_SUSPEND, TRAFFIC_CONN_SUSPEND_STREAK))
     while True:
         try:
             monitor_once()
