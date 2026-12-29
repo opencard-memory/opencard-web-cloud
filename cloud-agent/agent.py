@@ -11,10 +11,14 @@ OpenCard Web Cloud Host Agent (compute host: opencard / opencard.duckdns.org)
   containers is policy-routed through Cloudflare WARP (fwmark 0x1 -> table 51820);
   host traffic is never routed through WARP.
 """
+import hashlib
 import hmac
 import json
 import os
 import re
+import secrets
+import shlex
+import shutil
 import socket
 import subprocess
 import sys
@@ -76,11 +80,29 @@ TRAFFIC_NET_WARN_MBPS = float(os.environ.get("AGENT_TRAFFIC_NET_WARN_MBPS", "7.0
 TRAFFIC_NET_SUSPEND_MBPS = float(os.environ.get("AGENT_TRAFFIC_NET_SUSPEND_MBPS", "8.5"))
 TRAFFIC_NET_WARN_STREAK = max(1, int(os.environ.get("AGENT_TRAFFIC_NET_WARN_STREAK", "2")))
 TRAFFIC_NET_SUSPEND_STREAK = max(1, int(os.environ.get("AGENT_TRAFFIC_NET_SUSPEND_STREAK", "3")))
-TRAFFIC_CONN_WARN = max(1, int(os.environ.get("AGENT_TRAFFIC_CONN_WARN", "40")))
-TRAFFIC_CONN_SUSPEND = max(1, int(os.environ.get("AGENT_TRAFFIC_CONN_SUSPEND", "120")))
+TRAFFIC_CONN_WARN = max(1, int(os.environ.get("AGENT_TRAFFIC_CONN_WARN", "35")))
+TRAFFIC_CONN_SUSPEND = max(1, int(os.environ.get("AGENT_TRAFFIC_CONN_SUSPEND", "100")))
 TRAFFIC_CONN_WARN_STREAK = max(1, int(os.environ.get("AGENT_TRAFFIC_CONN_WARN_STREAK", "2")))
-TRAFFIC_CONN_SUSPEND_STREAK = max(1, int(os.environ.get("AGENT_TRAFFIC_CONN_SUSPEND_STREAK", "2")))
+TRAFFIC_CONN_SUSPEND_STREAK = max(1, int(os.environ.get("AGENT_TRAFFIC_CONN_SUSPEND_STREAK", "3")))
 SUSPEND_MSG = "트래픽·이용 정책 위반(악용 의심)으로 자동 중지된 인스턴스예요. 이의가 있으면 flags@opencard.uk 로 문의해 주세요."
+# Proxy/VPN/tunnel engine process basenames detected from `docker top` on the host.
+# Intentionally EXACT names only: normal web/app/tunnel tools such as cloudflared, nginx,
+# caddy, sshd, docker-proxy, screen, node, python, httpd are never matched.
+PROXY_PROCESS_NAMES = frozenset([
+    "xray", "v2ray", "sing-box", "hysteria", "hysteria2", "clash", "mihomo",
+    "frps", "shadowsocks", "ss-server", "ssserver", "trojan", "trojan-go",
+    "tuic-server", "snell-server", "naiveproxy",
+])
+
+# ---------------- Suspended-instance user file download ----------------
+# Built without starting/restarting the container: `docker cp` copies only user-data paths
+# from the stopped container into a staging dir, then GNU tar writes a .tar.gz with size/rate caps.
+ARCHIVE_DIR = os.environ.get("AGENT_ARCHIVE_DIR", "/opt/opencard-cloud-agent/archives")
+ARCHIVE_MAX_MB = max(1, int(os.environ.get("AGENT_ARCHIVE_MAX_MB", "256")))
+ARCHIVE_TTL_SEC = max(60, int(os.environ.get("AGENT_ARCHIVE_TTL_SEC", "900")))
+ARCHIVE_RATE_MAX = max(1, int(os.environ.get("AGENT_ARCHIVE_RATE_MAX", "3")))
+ARCHIVE_RATE_WINDOW = max(60, int(os.environ.get("AGENT_ARCHIVE_RATE_WINDOW", "3600")))
+ARCHIVE_USER_PATHS = ("root", "home", "var/www", "app", "srv", "opt", "usr/src/app", "data", "workspace")
 
 # ---------------- ubuntu-to-alpine (Ubuntu/Debian command shim for Alpine) ----------------
 # Installs github.com/opencard-memory/ubuntu-to-alpine inside an instance so apt, systemctl,
@@ -105,6 +127,14 @@ class ConflictError(Exception):
     pass
 
 
+class ArchiveRateLimitError(RuntimeError):
+    pass
+
+
+class ArchiveTooLargeError(RuntimeError):
+    pass
+
+
 class PortInUseError(ConflictError):
     """Raised when a requested host port is already occupied by another process/container."""
     def __init__(self, port, message=None):
@@ -126,6 +156,7 @@ def _default_traffic():
         "status": "normal", "reason": "", "flags": [], "suspendedAt": None, "warningAt": None,
         "updatedAt": iso_now(), "rxBytes": None, "txBytes": None, "rxMbps": 0.0, "txMbps": 0.0,
         "connections": 0, "cpuPct": None, "cpuQuotaPct": None, "memBytes": None, "samples": 0,
+        "proxyProcesses": [],
         "streaks": {"cpu": 0, "net": 0, "conn": 0}, "_ts": None,
     }
 
@@ -149,7 +180,7 @@ def traffic_public(iid):
         return {k: e.get(k) for k in (
             "status", "reason", "flags", "suspendedAt", "warningAt", "updatedAt",
             "rxBytes", "txBytes", "rxMbps", "txMbps", "connections", "cpuPct",
-            "cpuQuotaPct", "memBytes", "samples")}
+            "cpuQuotaPct", "memBytes", "samples", "proxyProcesses")}
 
 
 def traffic_status(iid):
@@ -174,6 +205,8 @@ def load_traffic_state():
                         d.update(e)
                         if not isinstance(d.get("streaks"), dict):
                             d["streaks"] = {"cpu": 0, "net": 0, "conn": 0}
+                        if not isinstance(d.get("proxyProcesses"), list):
+                            d["proxyProcesses"] = []
                         d["_ts"] = None  # reset rate baseline after agent restart
                         _TRAFFIC[str(iid)] = d
     except FileNotFoundError:
@@ -209,6 +242,37 @@ def _split_hostport(v):
         return (v[1:i], v[i + 2:]) if i >= 0 else (v, "")
     i = v.rfind(":")
     return (v[:i], v[i + 1:]) if i > 0 else (v, "")
+
+
+def detect_proxy_processes(cname):
+    """Detect prohibited proxy/VPN engine processes using host-side `docker top` only.
+
+    Never reads the container filesystem or file contents. Only the executable basename
+    (argv[0]) of each process in the container's PID namespace is compared against the
+    exact allow-list of dedicated proxy/tunnel engines.
+    """
+    rc, out, _ = sh(daemon_for(cname) + ["top", cname, "-eo", "pid,args"], timeout=15)
+    if rc != 0 or not (out or "").strip():
+        return []
+    hits = set()
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = line.split(None, 1)
+        if len(parts) < 2 or not parts[0].isdigit():
+            continue
+        args = parts[1].strip()
+        if not args:
+            continue
+        try:
+            argv0 = shlex.split(args, posix=True)[0]
+        except Exception:
+            argv0 = args.split()[0]
+        base = os.path.basename(argv0).strip().lower()
+        if base in PROXY_PROCESS_NAMES:
+            hits.add(base)
+    return sorted(hits)
 
 
 def container_outbound_connections(cname, pid=None):
@@ -261,6 +325,7 @@ def clear_traffic_flag(iid):
         e["flags"] = []
         e["suspendedAt"] = None
         e["warningAt"] = None
+        e["proxyProcesses"] = []
         e["streaks"] = {"cpu": 0, "net": 0, "conn": 0}
         e["updatedAt"] = iso_now()
         e["_ts"] = None
@@ -309,70 +374,75 @@ def monitor_once():
     now_iso = iso_now()
     for iid, cname, _is_hdd in running:
         try:
-            st = stats.get(cname)
-            if not st:
-                continue
             e = traffic_ensure(iid)
-            cpu_pct = float(str(st[0]).replace("%", "").strip() or 0)
-            rcq, nano, _ = sh(daemon_for(cname) + ["inspect", "-f", "{{.HostConfig.NanoCpus}}", cname], timeout=10)
-            try:
-                quota_cpus = float(nano) / 1e9 if (rcq == 0 and nano and nano.strip() not in ("0", "<no value>")) else 0.1
-            except ValueError:
-                quota_cpus = 0.1
-            if quota_cpus <= 0:
-                quota_cpus = 0.1
-            cpu_quota_pct = (cpu_pct / (quota_cpus * 100.0)) * 100.0
-            mu = str(st[1]).split("/")
-            mem_bytes = parse_size(mu[0]) if mu else None
-            rx, tx = parse_io(st[2])
-            prev_ts = e.get("_ts")
-            rx_mbps = tx_mbps = 0.0
-            if prev_ts and rx is not None and tx is not None and e.get("rxBytes") is not None and now > prev_ts:
-                dt = now - prev_ts
-                if 0 < dt <= max(300, MONITOR_INTERVAL * 6):
-                    rx_mbps = max(0.0, (rx - e["rxBytes"]) * 8 / dt / 1e6)
-                    tx_mbps = max(0.0, (tx - e.get("txBytes", 0)) * 8 / dt / 1e6)
-            e["_ts"] = now
-            conns = container_outbound_connections(cname)
-            if conns is None:
-                conns = int(e.get("connections") or 0)
-            e["cpuPct"] = round(cpu_pct, 3)
-            e["cpuQuotaPct"] = round(cpu_quota_pct, 1)
-            e["memBytes"] = mem_bytes
-            e["rxBytes"] = rx
-            e["txBytes"] = tx
-            e["rxMbps"] = round(rx_mbps, 3)
-            e["txMbps"] = round(tx_mbps, 3)
-            e["connections"] = conns
-            e["samples"] = int(e.get("samples") or 0) + 1
-            e["updatedAt"] = now_iso
-
-            streaks = e["streaks"]
-            net_mbps = max(rx_mbps, tx_mbps)
-            streaks["cpu"] = int(streaks.get("cpu", 0)) + 1 if cpu_quota_pct >= TRAFFIC_CPU_WARN_PCT else 0
-            streaks["net"] = int(streaks.get("net", 0)) + 1 if net_mbps >= TRAFFIC_NET_WARN_MBPS else 0
-            streaks["conn"] = int(streaks.get("conn", 0)) + 1 if conns >= TRAFFIC_CONN_WARN else 0
-
+            # Host-kernel process check (docker top only; no container FS access).
+            proc_hits = detect_proxy_processes(cname)
+            e["proxyProcesses"] = proc_hits
             suspend_flags, suspend_reasons = [], []
             warn_flags, warn_reasons = [], []
-            if cpu_quota_pct >= TRAFFIC_CPU_SUSPEND_PCT and streaks["cpu"] >= TRAFFIC_CPU_SUSPEND_STREAK:
-                suspend_flags.append("cpu_sustained")
-                suspend_reasons.append("지속적인 CPU 과부하: 할당량의 %.1f%% (기준 %.0f%%) %d회 연속 — 채굴·매크로 의심" % (cpu_quota_pct, TRAFFIC_CPU_SUSPEND_PCT, streaks["cpu"]))
-            elif streaks["cpu"] >= TRAFFIC_CPU_WARN_STREAK:
-                warn_flags.append("cpu_high")
-                warn_reasons.append("CPU 사용률 높음: 할당량의 %.1f%% %d회 연속" % (cpu_quota_pct, streaks["cpu"]))
-            if net_mbps >= TRAFFIC_NET_SUSPEND_MBPS and streaks["net"] >= TRAFFIC_NET_SUSPEND_STREAK:
-                suspend_flags.append("net_sustained")
-                suspend_reasons.append("대역폭 한계 근접 지속: %.2f Mbps %d회 연속 — 트래픽 남용·프록시 의심" % (net_mbps, streaks["net"]))
-            elif streaks["net"] >= TRAFFIC_NET_WARN_STREAK:
-                warn_flags.append("net_high")
-                warn_reasons.append("네트워크 사용량 급증: %.2f Mbps %d회 연속" % (net_mbps, streaks["net"]))
-            if conns >= TRAFFIC_CONN_SUSPEND and streaks["conn"] >= TRAFFIC_CONN_SUSPEND_STREAK:
-                suspend_flags.append("conn_burst")
-                suspend_reasons.append("아웃바운드 TCP 연결 급증: %d개 (기준 %d개) %d회 연속 — 포트스캔·스팸·봇 의심" % (conns, TRAFFIC_CONN_SUSPEND, streaks["conn"]))
-            elif streaks["conn"] >= TRAFFIC_CONN_WARN_STREAK:
-                warn_flags.append("conn_high")
-                warn_reasons.append("아웃바운드 TCP 연결 증가: %d개 %d회 연속" % (conns, streaks["conn"]))
+            if proc_hits:
+                suspend_flags.append("abuse_proxy_process")
+                suspend_reasons.append("금지된 프록시·VPN 프로그램 실행 감지: %s (프로세스명 기준) — 이용약관 제5조 위반" % ", ".join(proc_hits))
+            st = stats.get(cname)
+            if st:
+                cpu_pct = float(str(st[0]).replace("%", "").strip() or 0)
+                rcq, nano, _ = sh(daemon_for(cname) + ["inspect", "-f", "{{.HostConfig.NanoCpus}}", cname], timeout=10)
+                try:
+                    quota_cpus = float(nano) / 1e9 if (rcq == 0 and nano and nano.strip() not in ("0", "<no value>")) else 0.1
+                except ValueError:
+                    quota_cpus = 0.1
+                if quota_cpus <= 0:
+                    quota_cpus = 0.1
+                cpu_quota_pct = (cpu_pct / (quota_cpus * 100.0)) * 100.0
+                mu = str(st[1]).split("/")
+                mem_bytes = parse_size(mu[0]) if mu else None
+                rx, tx = parse_io(st[2])
+                prev_ts = e.get("_ts")
+                rx_mbps = tx_mbps = 0.0
+                if prev_ts and rx is not None and tx is not None and e.get("rxBytes") is not None and now > prev_ts:
+                    dt = now - prev_ts
+                    if 0 < dt <= max(300, MONITOR_INTERVAL * 6):
+                        rx_mbps = max(0.0, (rx - e["rxBytes"]) * 8 / dt / 1e6)
+                        tx_mbps = max(0.0, (tx - e.get("txBytes", 0)) * 8 / dt / 1e6)
+                e["_ts"] = now
+                conns = container_outbound_connections(cname)
+                if conns is None:
+                    conns = int(e.get("connections") or 0)
+                e["cpuPct"] = round(cpu_pct, 3)
+                e["cpuQuotaPct"] = round(cpu_quota_pct, 1)
+                e["memBytes"] = mem_bytes
+                e["rxBytes"] = rx
+                e["txBytes"] = tx
+                e["rxMbps"] = round(rx_mbps, 3)
+                e["txMbps"] = round(tx_mbps, 3)
+                e["connections"] = conns
+                e["samples"] = int(e.get("samples") or 0) + 1
+
+                streaks = e["streaks"]
+                net_mbps = max(rx_mbps, tx_mbps)
+                streaks["cpu"] = int(streaks.get("cpu", 0)) + 1 if cpu_quota_pct >= TRAFFIC_CPU_WARN_PCT else 0
+                streaks["net"] = int(streaks.get("net", 0)) + 1 if net_mbps >= TRAFFIC_NET_WARN_MBPS else 0
+                streaks["conn"] = int(streaks.get("conn", 0)) + 1 if conns >= TRAFFIC_CONN_WARN else 0
+
+                if cpu_quota_pct >= TRAFFIC_CPU_SUSPEND_PCT and streaks["cpu"] >= TRAFFIC_CPU_SUSPEND_STREAK:
+                    suspend_flags.append("cpu_sustained")
+                    suspend_reasons.append("지속적인 CPU 과부하: 할당량의 %.1f%% (기준 %.0f%%) %d회 연속 — 채굴·매크로 의심" % (cpu_quota_pct, TRAFFIC_CPU_SUSPEND_PCT, streaks["cpu"]))
+                elif streaks["cpu"] >= TRAFFIC_CPU_WARN_STREAK:
+                    warn_flags.append("cpu_high")
+                    warn_reasons.append("CPU 사용률 높음: 할당량의 %.1f%% %d회 연속" % (cpu_quota_pct, streaks["cpu"]))
+                if net_mbps >= TRAFFIC_NET_SUSPEND_MBPS and streaks["net"] >= TRAFFIC_NET_SUSPEND_STREAK:
+                    suspend_flags.append("net_sustained")
+                    suspend_reasons.append("대역폭 한계 근접 지속: %.2f Mbps %d회 연속 — 트래픽 남용·프록시 의심" % (net_mbps, streaks["net"]))
+                elif streaks["net"] >= TRAFFIC_NET_WARN_STREAK:
+                    warn_flags.append("net_high")
+                    warn_reasons.append("네트워크 사용량 급증: %.2f Mbps %d회 연속" % (net_mbps, streaks["net"]))
+                if conns >= TRAFFIC_CONN_SUSPEND and streaks["conn"] >= TRAFFIC_CONN_SUSPEND_STREAK:
+                    suspend_flags.append("conn_burst")
+                    suspend_reasons.append("아웃바운드 TCP 연결 급증: %d개 (기준 %d개) %d회 연속 — 포트스캔·스팸·봇 의심" % (conns, TRAFFIC_CONN_SUSPEND, streaks["conn"]))
+                elif streaks["conn"] >= TRAFFIC_CONN_WARN_STREAK:
+                    warn_flags.append("conn_high")
+                    warn_reasons.append("아웃바운드 TCP 연결 증가: %d개 %d회 연속" % (conns, streaks["conn"]))
+            e["updatedAt"] = now_iso
 
             if e.get("status") != "suspended":
                 if suspend_flags:
@@ -429,12 +499,16 @@ def monitor_once():
         ensure_nginx_running()
     except Exception as ex:  # noqa
         sys.stderr.write("[nginx] monitor resync error: %s\n" % ex)
+    try:
+        prune_archives()
+    except Exception as ex:  # noqa
+        sys.stderr.write("[archive] prune error: %s\n" % ex)
     _MONITOR_INFO["lastRun"] = now_iso
     save_traffic_state()
 
 
 def monitor_loop():
-    sys.stderr.write("[traffic] monitor started (interval=%ds, thresholds cpu>%s%%/%s x%s suspend, net>%s Mbps x%s suspend, conn>%s x%s suspend)\n" % (
+    sys.stderr.write("[traffic] monitor started (interval=%ds, thresholds cpu>%s%%/%s x%s suspend, net>%s Mbps x%s suspend, conn>%s x%s suspend, proxy-process exact)\n" % (
         MONITOR_INTERVAL, TRAFFIC_CPU_WARN_PCT, TRAFFIC_CPU_SUSPEND_PCT, TRAFFIC_CPU_SUSPEND_STREAK,
         TRAFFIC_NET_SUSPEND_MBPS, TRAFFIC_NET_SUSPEND_STREAK, TRAFFIC_CONN_SUSPEND, TRAFFIC_CONN_SUSPEND_STREAK))
     while True:
@@ -1627,6 +1701,10 @@ def delete_instance(iid):
         if rc != 0:
             raise RuntimeError("docker rm failed: " + (err or out)[-300:])
     remove_nginx_conf(iid)
+    try:
+        _purge_archives_for_instance(iid)
+    except Exception:
+        pass
     with _TRAFFIC_LOCK:
         _TRAFFIC.pop(iid, None)
     save_traffic_state()
@@ -1644,6 +1722,209 @@ def delete_instance(iid):
     if had_ports:
         sys.stderr.write("[ports] cleaned up forwarded ports of deleted instance %s\n" % iid)
     return {"ok": True, "existed": existed}
+
+
+_ARCHIVE_LOCK = threading.Lock()
+_ARCHIVE_BUILDS = {}
+_ARCHIVE_ACTIVE = 0
+
+
+def prune_archives():
+    """Remove expired archive files and metadata from the archive directory."""
+    try:
+        os.makedirs(ARCHIVE_DIR, exist_ok=True)
+    except OSError:
+        return
+    now = time.time()
+    try:
+        names = os.listdir(ARCHIVE_DIR)
+    except OSError:
+        return
+    for name in names:
+        p = os.path.join(ARCHIVE_DIR, name)
+        try:
+            if os.path.isfile(p) and now - os.path.getmtime(p) > ARCHIVE_TTL_SEC + 60:
+                os.remove(p)
+        except OSError:
+            pass
+
+
+def _archive_rate_check(iid):
+    now = time.time()
+    with _ARCHIVE_LOCK:
+        arr = [t for t in _ARCHIVE_BUILDS.get(iid, []) if now - t < ARCHIVE_RATE_WINDOW]
+        if len(arr) >= ARCHIVE_RATE_MAX:
+            raise ArchiveRateLimitError("파일 다운로드 요청이 너무 많아요. 잠시 후 다시 시도해 주세요.")
+        arr.append(now)
+        _ARCHIVE_BUILDS[iid] = arr
+
+
+def _prune_empty_dirs(root):
+    for cur, dirs, files in os.walk(root, topdown=False):
+        if cur == root:
+            continue
+        try:
+            if not os.listdir(cur):
+                os.rmdir(cur)
+        except OSError:
+            pass
+
+
+def _purge_archives_for_instance(iid):
+    try:
+        names = os.listdir(ARCHIVE_DIR)
+    except OSError:
+        return
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        p = os.path.join(ARCHIVE_DIR, name)
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            if meta.get("iid") == iid or meta.get("id") == iid:
+                tok = name[:-5]
+                for q in (p, os.path.join(ARCHIVE_DIR, tok + ".tar.gz")):
+                    try:
+                        os.remove(q)
+                    except OSError:
+                        pass
+        except Exception:
+            continue
+
+
+def archive_instance(iid):
+    """Create a .tar.gz of user-data paths from the stopped container (never starts it)."""
+    global _ARCHIVE_ACTIVE
+    cname = container_name(iid)
+    meta = container_meta(cname)
+    if meta is None:
+        return None
+    _archive_rate_check(iid)
+    with _ARCHIVE_LOCK:
+        if _ARCHIVE_ACTIVE >= 1:
+            raise ArchiveRateLimitError("다른 파일 압축 요청을 처리 중이에요. 잠시 후 다시 시도해 주세요.")
+        _ARCHIVE_ACTIVE += 1
+    staging = None
+    archive_path = None
+    try:
+        prune_archives()
+        os.makedirs(ARCHIVE_DIR, exist_ok=True)
+        try:
+            os.chmod(ARCHIVE_DIR, 0o700)
+        except OSError:
+            pass
+        token = secrets.token_hex(16)
+        staging = os.path.join(ARCHIVE_DIR, ".staging-" + token)
+        os.makedirs(staging, exist_ok=True)
+        dp = daemon_for(cname)
+        included = []
+        for rel in ARCHIVE_USER_PATHS:
+            dest = os.path.join(staging, rel)
+            parent = os.path.dirname(dest)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            rc, out, err = sh(dp + ["cp", cname + ":/" + rel, dest], timeout=90)
+            if rc == 0:
+                included.append("/" + rel)
+            else:
+                try:
+                    if os.path.isdir(dest) and not os.listdir(dest):
+                        os.rmdir(dest)
+                except OSError:
+                    pass
+        _prune_empty_dirs(staging)
+        max_bytes = ARCHIVE_MAX_MB * 1024 * 1024
+        rc, out, _ = sh(["du", "-sb", staging], timeout=30)
+        total_bytes = 0
+        if rc == 0 and out:
+            try:
+                total_bytes = int(out.split()[0])
+            except (ValueError, IndexError):
+                total_bytes = 0
+        if total_bytes > max_bytes:
+            raise ArchiveTooLargeError("내려받을 파일 크기(%.1f MB)가 최대 허용치(%d MB)를 초과해 다운로드할 수 없어요." % (total_bytes / 1048576.0, ARCHIVE_MAX_MB))
+        try:
+            with open(os.path.join(staging, "README-DOWNLOAD.txt"), "w", encoding="utf-8") as f:
+                f.write("OpenCard Web Cloud — suspended instance file download\n")
+                f.write("Instance: %s (%s)\n" % (meta.get("name") or iid, iid))
+                f.write("Created: %s UTC\n" % iso_now())
+                f.write("Included user-data paths: %s\n" % (", ".join(included) if included else "(none)"))
+                f.write("This archive contains only user-data paths from the stopped container; system binaries were not copied.\n")
+        except OSError:
+            pass
+        file_count = 0
+        for _root, _dirs, files in os.walk(staging):
+            file_count += len(files)
+        safe_name = re.sub(r"[^a-z0-9-]+", "", (meta.get("name") or iid).lower()) or iid
+        filename = "%s-files-%s.tar.gz" % (safe_name, time.strftime("%Y%m%d-%H%M%S"))
+        archive_path = os.path.join(ARCHIVE_DIR, token + ".tar.gz")
+        rc, out, err = sh(["tar", "-czf", archive_path, "-C", staging, "."], timeout=180)
+        if rc != 0:
+            raise RuntimeError("archive failed: " + ((err or out)[-200:]))
+        size = os.path.getsize(archive_path)
+        if size > max_bytes:
+            raise ArchiveTooLargeError("압축된 파일 크기(%.1f MB)가 최대 허용치(%d MB)를 초과해 다운로드할 수 없어요." % (size / 1048576.0, ARCHIVE_MAX_MB))
+        h = hashlib.sha256()
+        with open(archive_path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        expires = time.time() + ARCHIVE_TTL_SEC
+        res = {
+            "ok": True, "id": iid, "name": meta.get("name") or "", "filename": filename,
+            "sizeBytes": size, "sha256": h.hexdigest(), "downloadToken": token,
+            "fileCount": file_count, "included": included,
+            "expiresAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires)),
+        }
+        meta_out = dict(res)
+        meta_out.update({"iid": iid, "createdAt": iso_now(), "expiresEpoch": expires})
+        meta_path = os.path.join(ARCHIVE_DIR, token + ".json")
+        with open(meta_path, "w", encoding="utf-8") as f:
+            json.dump(meta_out, f, ensure_ascii=False)
+        try:
+            os.chmod(archive_path, 0o600)
+            os.chmod(meta_path, 0o600)
+        except OSError:
+            pass
+        return res
+    except Exception:
+        if archive_path:
+            try:
+                if os.path.exists(archive_path):
+                    os.remove(archive_path)
+            except OSError:
+                pass
+        raise
+    finally:
+        if staging:
+            shutil.rmtree(staging, ignore_errors=True)
+        with _ARCHIVE_LOCK:
+            _ARCHIVE_ACTIVE = max(0, _ARCHIVE_ACTIVE - 1)
+
+
+def get_archive(token):
+    if not re.match(r"^[a-f0-9]{32}$", token or ""):
+        return None
+    meta_path = os.path.join(ARCHIVE_DIR, token + ".json")
+    archive_path = os.path.join(ARCHIVE_DIR, token + ".tar.gz")
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+    except Exception:
+        return None
+    try:
+        if float(meta.get("expiresEpoch") or 0) < time.time():
+            for p in (meta_path, archive_path):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+            return None
+    except (TypeError, ValueError):
+        return None
+    if not os.path.isfile(archive_path):
+        return None
+    return archive_path, meta
 
 
 def _container_upper_dir(cname):
@@ -1934,6 +2215,26 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _send_archive(self, path, meta):
+        size = os.path.getsize(path)
+        fname = re.sub(r"[^A-Za-z0-9._-]+", "_", str(meta.get("filename") or "instance-files.tar.gz"))
+        self.send_response(200)
+        self.send_header("Content-Type", "application/gzip")
+        self.send_header("Content-Disposition", 'attachment; filename="%s"' % fname)
+        self.send_header("Content-Length", str(size))
+        self.send_header("X-Archive-SHA256", str(meta.get("sha256") or ""))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            with open(path, "rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
     def _authed(self):
         if not TOKEN:
             return False
@@ -2025,6 +2326,12 @@ class Handler(BaseHTTPRequestHandler):
                 t = traffic_ensure(iid)
                 t = traffic_public(iid)
             return self._send(200, {"id": iid, "traffic": t})
+        m = re.match(r"^/archives/([a-f0-9]{32})$", p)
+        if m:
+            got = get_archive(m.group(1))
+            if not got:
+                return self._send(404, {"error": "archive not found or expired"})
+            return self._send_archive(got[0], got[1])
         m = re.match(r"^/instances/([a-z0-9]+)/logs$", p)
         if m:
             iid = m.group(1)
@@ -2081,6 +2388,22 @@ class Handler(BaseHTTPRequestHandler):
                 if st is None:
                     return self._send(404, {"error": "instance not found"})
                 return self._send(200, st)
+            m = re.match(r"^/instances/([a-z0-9]+)/archive$", p)
+            if m:
+                iid = m.group(1)
+                if not ID_RE.match(iid):
+                    return self._send(400, {"error": "invalid id"})
+                try:
+                    res = archive_instance(iid)
+                except ArchiveRateLimitError as e:
+                    return self._send(429, {"error": str(e), "code": "rate_limited"})
+                except ArchiveTooLargeError as e:
+                    return self._send(413, {"error": str(e), "code": "archive_too_large"})
+                except ConflictError as e:
+                    return self._send(409, {"error": str(e)})
+                if res is None:
+                    return self._send(404, {"error": "instance not found"})
+                return self._send(200, res)
             m = re.match(r"^/instances/([a-z0-9]+)/clear-flag$", p)
             if m:
                 iid = m.group(1)
