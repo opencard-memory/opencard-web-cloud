@@ -127,6 +127,19 @@ PROXY_PROCESS_NAMES = frozenset([
     "tuic-server", "snell-server", "naiveproxy",
 ])
 
+# Known-prohibited executable SHA-256 database (built from official upstream releases;
+# see update-proxy-hashes.py). Only the SHA-256 of /proc/<pid>/exe is computed and
+# compared — container file contents are never read, stored or transmitted.
+PROXY_HASH_DB_FILE = os.environ.get("AGENT_PROXY_HASH_DB", "/opt/opencard-cloud-agent/proxy-hashes.json")
+PROXY_HASH_MAX_BYTES = max(1024 * 1024, int(os.environ.get("AGENT_PROXY_HASH_MAX_BYTES", str(150 * 1024 * 1024))))
+_PROXY_HASH_LOCK = threading.Lock()
+_PROXY_HASH_DB = {"entries": {}, "meta": {}}
+_PROXY_HASH_DB_SIG = None
+_EXE_HASH_LOCK = threading.Lock()
+_EXE_HASH_CACHE = {}
+_EXE_HASH_CACHE_MAX = 2048
+_PROXY_HASH_WARNED = set()
+
 # ---------------- Suspended-instance user file download ----------------
 # Built without starting/restarting the container: `docker cp` copies only user-data paths
 # from the stopped container into a staging dir, then GNU tar writes a .tar.gz with size/rate caps.
@@ -204,6 +217,8 @@ def _normalize_traffic(e):
             e[k] = 0
     if not isinstance(e.get("proxyProcesses"), list):
         e["proxyProcesses"] = []
+    if not isinstance(e.get("proxyHashMatches"), list):
+        e["proxyHashMatches"] = []
     return e
 
 
@@ -212,7 +227,7 @@ def _default_traffic():
         "status": "normal", "reason": "", "flags": [], "suspendedAt": None, "warningAt": None,
         "updatedAt": iso_now(), "rxBytes": None, "txBytes": None, "rxMbps": 0.0, "txMbps": 0.0,
         "connections": 0, "cpuPct": None, "cpuQuotaPct": None, "memBytes": None, "samples": 0,
-        "proxyProcesses": [], "hourRxBytes": 0, "hourTxBytes": 0, "window": [],
+        "proxyProcesses": [], "proxyHashMatches": [], "hourRxBytes": 0, "hourTxBytes": 0, "window": [],
         "streaks": _default_streaks(), "_ts": None,
     }
 
@@ -235,7 +250,7 @@ def traffic_public(iid):
         return {k: e.get(k) for k in (
             "status", "reason", "flags", "suspendedAt", "warningAt", "updatedAt",
             "rxBytes", "txBytes", "rxMbps", "txMbps", "connections", "cpuPct",
-            "cpuQuotaPct", "memBytes", "samples", "proxyProcesses",
+            "cpuQuotaPct", "memBytes", "samples", "proxyProcesses", "proxyHashMatches",
             "hourRxBytes", "hourTxBytes")}
 
 
@@ -297,17 +312,12 @@ def _split_hostport(v):
     return (v[:i], v[i + 1:]) if i > 0 else (v, "")
 
 
-def detect_proxy_processes(cname):
-    """Detect prohibited proxy/VPN engine processes using host-side `docker top` only.
-
-    Never reads the container filesystem or file contents. Only the executable basename
-    (argv[0]) of each process in the container's PID namespace is compared against the
-    exact allow-list of dedicated proxy/tunnel engines.
-    """
+def container_processes(cname):
+    """List (host_pid, args) for processes in the container's PID namespace via `docker top`."""
     rc, out, _ = sh(daemon_for(cname) + ["top", cname, "-eo", "pid,args"], timeout=15)
     if rc != 0 or not (out or "").strip():
         return []
-    hits = set()
+    procs = []
     for line in out.splitlines():
         line = line.strip()
         if not line:
@@ -316,8 +326,22 @@ def detect_proxy_processes(cname):
         if len(parts) < 2 or not parts[0].isdigit():
             continue
         args = parts[1].strip()
-        if not args:
-            continue
+        if args:
+            procs.append((parts[0], args))
+    return procs
+
+
+def detect_proxy_processes(cname, procs=None):
+    """Detect prohibited proxy/VPN engine processes using host-side `docker top` only.
+
+    Never reads the container filesystem or file contents. Only the executable basename
+    (argv[0]) of each process in the container's PID namespace is compared against the
+    exact allow-list of dedicated proxy/tunnel engines.
+    """
+    if procs is None:
+        procs = container_processes(cname)
+    hits = set()
+    for _pid, args in procs:
         try:
             argv0 = shlex.split(args, posix=True)[0]
         except Exception:
@@ -327,6 +351,138 @@ def detect_proxy_processes(cname):
             hits.add(base)
     return sorted(hits)
 
+
+def _file_sig(path):
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        return None
+
+
+def load_proxy_hash_db(force=False):
+    """Load (or reload when the file changed) the known prohibited executable hash DB.
+
+    A missing or corrupt file never crashes the monitor; the previous in-memory DB is kept.
+    """
+    global _PROXY_HASH_DB, _PROXY_HASH_DB_SIG
+    path = PROXY_HASH_DB_FILE
+    sig = _file_sig(path)
+    if sig is None:
+        if force or _PROXY_HASH_DB_SIG is not None:
+            with _PROXY_HASH_LOCK:
+                _PROXY_HASH_DB = {"entries": {}, "meta": {}}
+                _PROXY_HASH_DB_SIG = None
+            if force:
+                sys.stderr.write("[proxy-hash] hash DB not found: %s\n" % path)
+        return _PROXY_HASH_DB
+    if not force and sig == _PROXY_HASH_DB_SIG:
+        return _PROXY_HASH_DB
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        raw_entries = data.get("entries") if isinstance(data, dict) else None
+        clean = {}
+        if isinstance(raw_entries, dict):
+            for h, meta in raw_entries.items():
+                hh = str(h).strip().lower()
+                if re.fullmatch(r"[0-9a-f]{64}", hh) and isinstance(meta, dict):
+                    clean[hh] = {
+                        "program": str(meta.get("program") or "proxy")[:40],
+                        "version": str(meta.get("version") or "")[:48],
+                        "binary": str(meta.get("binary") or "")[:48],
+                    }
+        with _PROXY_HASH_LOCK:
+            _PROXY_HASH_DB = {"entries": clean, "meta": {
+                "updatedAt": data.get("updatedAt") if isinstance(data, dict) else None,
+                "count": len(clean), "loadedAt": iso_now(),
+            }}
+            _PROXY_HASH_DB_SIG = sig
+        sys.stderr.write("[proxy-hash] loaded %d known proxy executable hashes from %s (updatedAt=%s)\n" % (
+            len(clean), path, (_PROXY_HASH_DB.get("meta") or {}).get("updatedAt")))
+    except Exception as ex:  # keep previous DB on corrupt/incomplete file
+        key = "db:" + str(ex)[:80]
+        if key not in _PROXY_HASH_WARNED:
+            _PROXY_HASH_WARNED.add(key)
+            sys.stderr.write("[proxy-hash] hash DB load failed (%s): %s\n" % (path, ex))
+    return _PROXY_HASH_DB
+
+
+def _exe_sha256(pid):
+    """Return SHA-256 of /proc/<pid>/exe, cached by (dev, ino, size, mtime_ns, ctime_ns).
+
+    Opens the executable through the process magic link and hashes from that same fd, so
+    only the executable's hash ever enters agent memory — file contents are never stored.
+    Files larger than PROXY_HASH_MAX_BYTES are skipped.
+    """
+    try:
+        fd = os.open("/proc/%s/exe" % pid, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except PermissionError:
+        if "perm" not in _PROXY_HASH_WARNED:
+            _PROXY_HASH_WARNED.add("perm")
+            sys.stderr.write("[proxy-hash] /proc/<pid>/exe not readable (agent needs root)\n")
+        return None
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if st.st_size <= 0 or st.st_size > PROXY_HASH_MAX_BYTES:
+            return None
+        key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        with _EXE_HASH_LOCK:
+            hit = _EXE_HASH_CACHE.get(key)
+        if hit is not None:
+            return hit
+        h = hashlib.sha256()
+        while True:
+            chunk = os.read(fd, 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+        digest = h.hexdigest()
+        with _EXE_HASH_LOCK:
+            if len(_EXE_HASH_CACHE) >= _EXE_HASH_CACHE_MAX:
+                for k in list(_EXE_HASH_CACHE.keys())[:max(1, _EXE_HASH_CACHE_MAX // 4)]:
+                    _EXE_HASH_CACHE.pop(k, None)
+            _EXE_HASH_CACHE[key] = digest
+        return digest
+    except OSError:
+        return None
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def detect_proxy_binary_hashes(procs):
+    """Compare SHA-256 of each container process executable against the known-prohibited hash DB.
+
+    Name-agnostic: detects a prohibited engine even if the file was renamed (e.g. `nginx`).
+    Returns a list of {program, version, binary, sha256 (16 hex prefix)} matches.
+    """
+    if not procs:
+        return []
+    db = load_proxy_hash_db()
+    entries = (db or {}).get("entries") or {}
+    if not entries:
+        return []
+    found = {}
+    for pid, _args in procs:
+        digest = _exe_sha256(pid)
+        if not digest:
+            continue
+        meta = entries.get(digest)
+        if meta:
+            key = (meta.get("program"), meta.get("version"), digest[:16])
+            if key not in found:
+                found[key] = {
+                    "program": meta.get("program") or "proxy",
+                    "version": meta.get("version") or "",
+                    "binary": meta.get("binary") or "",
+                    "sha256": digest[:16],
+                }
+    return sorted(found.values(), key=lambda x: (x["program"], x["version"], x["sha256"]))
 
 def container_outbound_connections(cname, pid=None):
     """Count non-listening TCP sockets owned by the container that talk to non-loopback peers.
@@ -543,6 +699,7 @@ def clear_traffic_flag(iid):
         e["suspendedAt"] = None
         e["warningAt"] = None
         e["proxyProcesses"] = []
+        e["proxyHashMatches"] = []
         e["streaks"] = _default_streaks()
         e["window"] = []
         e["hourRxBytes"] = 0
@@ -597,14 +754,27 @@ def monitor_once():
     for iid, cname, _is_hdd in running:
         try:
             e = traffic_ensure(iid)
-            # Host-kernel process check (docker top only; no container FS access).
-            proc_hits = detect_proxy_processes(cname)
+            # Host-kernel process check: `docker top` process names + SHA-256 of
+            # /proc/<pid>/exe only (no container FS contents are read or stored).
+            procs = container_processes(cname)
+            proc_hits = detect_proxy_processes(cname, procs=procs)
+            hash_hits = detect_proxy_binary_hashes(procs)
             e["proxyProcesses"] = proc_hits
+            e["proxyHashMatches"] = hash_hits
             suspend_flags, suspend_reasons = [], []
             warn_flags, warn_reasons = [], []
             if proc_hits:
                 suspend_flags.append("abuse_proxy_process")
                 suspend_reasons.append("금지된 프록시·VPN 프로그램 실행 감지: %s (프로세스명 기준) — 이용약관 제5조 위반" % ", ".join(proc_hits))
+            if hash_hits:
+                suspend_flags.append("abuse_proxy_hash")
+                hdesc = ", ".join(
+                    "%s%s (SHA-256 %s…)" % (
+                        h.get("program", "proxy"),
+                        (" " + h["version"]) if h.get("version") else "",
+                        h.get("sha256", "")[:16],
+                    ) for h in hash_hits)
+                suspend_reasons.append("금지된 프록시·VPN 프로그램 실행 감지: %s (실행 바이너리 SHA-256 해시 일치) — 이용약관 제5조 위반" % hdesc)
             st = stats.get(cname)
             if st:
                 cpu_pct = float(str(st[0]).replace("%", "").strip() or 0)
@@ -700,7 +870,9 @@ def monitor_once():
 
 
 def monitor_loop():
-    sys.stderr.write("[traffic] monitor started (interval=%ds, thresholds cpu>%s%%/%s x%s suspend, net>%s Mbps x%s suspend (TX>=%s), tx>%s/%s Mbps x%s suspend, bidir>%s/%s Mbps x%s suspend, hourly>%s MB & tx>%s MB suspend, conn>%s x%s suspend, proxy-process exact)\n" % (
+    db0 = load_proxy_hash_db()
+    sys.stderr.write("[proxy-hash] monitor hash DB entries=%d file=%s\n" % (len((db0 or {}).get("entries") or {}), PROXY_HASH_DB_FILE))
+    sys.stderr.write("[traffic] monitor started (interval=%ds, thresholds cpu>%s%%/%s x%s suspend, net>%s Mbps x%s suspend (TX>=%s), tx>%s/%s Mbps x%s suspend, bidir>%s/%s Mbps x%s suspend, hourly>%s MB & tx>%s MB suspend, conn>%s x%s suspend, proxy-process exact + exe sha256 hash)\n" % (
         MONITOR_INTERVAL, TRAFFIC_CPU_WARN_PCT, TRAFFIC_CPU_SUSPEND_PCT, TRAFFIC_CPU_SUSPEND_STREAK,
         TRAFFIC_NET_SUSPEND_MBPS, TRAFFIC_NET_SUSPEND_STREAK, TRAFFIC_NET_TX_MIN_MBPS,
         TRAFFIC_TX_WARN_MBPS, TRAFFIC_TX_SUSPEND_MBPS, TRAFFIC_TX_SUSPEND_STREAK,
@@ -2779,6 +2951,7 @@ def main():
     except Exception as e:  # noqa
         sys.stderr.write("network ensure failed: %s\n" % e)
     load_traffic_state()
+    load_proxy_hash_db(force=True)
     load_ports_state()
     load_ubuntu_tools_state()
     load_storage_state()
