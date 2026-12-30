@@ -219,6 +219,10 @@ def _normalize_traffic(e):
         e["proxyProcesses"] = []
     if not isinstance(e.get("proxyHashMatches"), list):
         e["proxyHashMatches"] = []
+    if not isinstance(e.get("listeningPorts"), list):
+        e["listeningPorts"] = []
+    if "listeningPortsAt" not in e:
+        e["listeningPortsAt"] = None
     return e
 
 
@@ -228,6 +232,7 @@ def _default_traffic():
         "updatedAt": iso_now(), "rxBytes": None, "txBytes": None, "rxMbps": 0.0, "txMbps": 0.0,
         "connections": 0, "cpuPct": None, "cpuQuotaPct": None, "memBytes": None, "samples": 0,
         "proxyProcesses": [], "proxyHashMatches": [], "hourRxBytes": 0, "hourTxBytes": 0, "window": [],
+        "listeningPorts": [], "listeningPortsAt": None,
         "streaks": _default_streaks(), "_ts": None,
     }
 
@@ -350,6 +355,186 @@ def detect_proxy_processes(cname, procs=None):
         if base in PROXY_PROCESS_NAMES:
             hits.add(base)
     return sorted(hits)
+
+
+# ---------------- Container listening port inventory ----------------
+# Host-side only: read the container network namespace socket tables through
+# /proc/<host_pid>/net/{tcp,tcp6,udp,udp6} and resolve each listening socket's inode to
+# the owning process name via /proc/<pid>/fd symlinks + /proc/<pid>/comm.
+# Container filesystem contents and command arguments are never read or stored.
+PORT_SERVICE_NAMES = {
+    22: "SSH", 25: "SMTP", 53: "DNS", 67: "DHCP", 68: "DHCP", 80: "HTTP", 110: "POP3",
+    111: "RPC", 123: "NTP", 143: "IMAP", 194: "IRC", 389: "LDAP", 443: "HTTPS",
+    445: "SMB", 465: "SMTPS", 587: "SMTP", 636: "LDAPS", 873: "rsync", 993: "IMAPS",
+    995: "POP3S", 1080: "SOCKS", 1194: "OpenVPN", 1433: "MSSQL", 1521: "Oracle",
+    1883: "MQTT", 2049: "NFS", 2375: "Docker API", 2376: "Docker TLS", 3000: "Web/Node",
+    3128: "HTTP Proxy", 3306: "MySQL", 3389: "RDP", 4000: "Web", 4369: "Erlang",
+    5000: "HTTP-alt", 5432: "PostgreSQL", 5601: "Kibana", 5672: "AMQP", 5900: "VNC",
+    6379: "Redis", 6443: "Kubernetes", 8000: "HTTP-alt", 8080: "HTTP-alt",
+    8081: "HTTP-alt", 8443: "HTTPS-alt", 8888: "HTTP-alt", 9000: "Metrics/App",
+    9090: "Metrics/App", 9200: "Elasticsearch", 11211: "Memcached", 15672: "RabbitMQ UI",
+    19132: "Minecraft Bedrock", 25565: "Minecraft", 27017: "MongoDB",
+}
+PROCESS_SERVICE_NAMES = {
+    "sshd": "SSH", "dropbear": "SSH", "nginx": "HTTP", "httpd": "HTTP", "apache2": "HTTP",
+    "lighttpd": "HTTP", "caddy": "HTTP", "mysqld": "MySQL", "mariadbd": "MySQL",
+    "redis-server": "Redis", "postgres": "PostgreSQL", "mongod": "MongoDB",
+    "node": "Node.js", "python3": "Python", "python": "Python", "dnsmasq": "DNS",
+    "chronyd": "NTP", "ntpd": "NTP",
+}
+LISTENING_PORTS_MAX = 30
+# Docker's embedded DNS resolver binds random loopback ports on 127.0.0.11 inside every
+# container network namespace; it is infrastructure noise, not an instance service.
+LISTENING_PORTS_IGNORE_BINDS = ("127.0.0.11",)
+
+
+def _format_proc_addr(hexaddr, v6=False):
+    """Convert /proc/net/{tcp,udp}[6] local_address hex into a printable IP string."""
+    try:
+        if not v6:
+            if len(hexaddr) != 8:
+                return ""
+            return socket.inet_ntop(socket.AF_INET, bytes.fromhex(hexaddr)[::-1])
+        if len(hexaddr) != 32:
+            return ""
+        raw = b"".join(bytes.fromhex(hexaddr[i:i + 8])[::-1] for i in range(0, 32, 8))
+        return socket.inet_ntop(socket.AF_INET6, raw)
+    except Exception:
+        return ""
+
+
+def _service_name_for_port(port, proto, process):
+    name = PORT_SERVICE_NAMES.get(port)
+    if name:
+        return name
+    if process:
+        pn = PROCESS_SERVICE_NAMES.get(process.lower())
+        if pn:
+            return pn
+        return process[:32]
+    return "UDP" if proto == "udp" else "TCP"
+
+
+def _merge_listening_port(found, entry):
+    """Keep one row per (proto, port): prefer a wildcard bind and a known process name."""
+    key = (entry["proto"], entry["port"])
+    prev = found.get(key)
+    if not prev:
+        found[key] = entry
+        return
+    wild = ("0.0.0.0", "::")
+    chosen = prev
+    if prev["bind"] not in wild and entry["bind"] in wild:
+        chosen = entry
+    if not chosen.get("process") and entry.get("process"):
+        chosen = dict(chosen, process=entry["process"],
+                      service=_service_name_for_port(chosen["port"], chosen["proto"], entry["process"]))
+    found[key] = chosen
+
+
+def _container_socket_owners(pids):
+    """Map socket inode -> host pid for sockets held open by the container's processes."""
+    owners = {}
+    for pid in pids:
+        fddir = "/proc/%s/fd" % pid
+        try:
+            fds = os.listdir(fddir)
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                link = os.readlink(os.path.join(fddir, fd))
+            except OSError:
+                continue
+            if link.startswith("socket:[") and link.endswith("]"):
+                inode = link[8:-1]
+                if inode and inode not in owners:
+                    owners[inode] = pid
+    return owners
+
+
+def _pid_process_name(pid, cache=None):
+    if cache is not None and pid in cache:
+        return cache[pid]
+    name = ""
+    try:
+        with open("/proc/%s/comm" % pid, "r", encoding="utf-8", errors="replace") as f:
+            name = f.read().strip()
+    except OSError:
+        pass
+    if not name:
+        try:
+            name = os.path.basename(os.readlink("/proc/%s/exe" % pid))
+            if name.endswith(" (deleted)"):
+                name = name[:-10]
+        except OSError:
+            name = ""
+    name = name.strip()[:32]
+    if cache is not None:
+        cache[pid] = name
+    return name
+
+
+def collect_listening_ports(cname, procs=None, pid=None):
+    """List TCP LISTEN / bound-UDP sockets inside a container's network namespace.
+
+    Only kernel socket tables (/proc/<host_pid>/net/{tcp,tcp6,udp,udp6}) and kernel
+    process metadata (/proc/<pid>/fd symlink targets, /proc/<pid>/comm) are read.
+    """
+    if procs is None:
+        procs = container_processes(cname)
+    pids = [str(p) for p, _args in (procs or [])]
+    if not pids:
+        if pid is None:
+            rc, pid, _ = sh(daemon_for(cname) + ["inspect", "-f", "{{.State.Pid}}", cname], timeout=10)
+            if rc != 0 or not (pid or "").isdigit() or pid == "0":
+                return []
+        pids = [str(pid)]
+    nspid = pids[0]
+    owners = _container_socket_owners(pids)
+    name_cache = {}
+    found = {}
+    for fn, proto, v6 in (("tcp", "tcp", False), ("tcp6", "tcp", True),
+                          ("udp", "udp", False), ("udp6", "udp", True)):
+        try:
+            with open("/proc/%s/net/%s" % (nspid, fn), "r", encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()[1:]
+        except OSError:
+            continue
+        for line in lines:
+            parts = line.split()
+            if len(parts) < 10:
+                continue
+            laddr_h, sep1, lport_h = parts[1].partition(":")
+            raddr_h, sep2, rport_h = parts[2].partition(":")
+            if not sep1 or not sep2:
+                continue
+            state = parts[3].upper()
+            inode = parts[9]
+            if proto == "tcp":
+                if state != "0A":  # 0A = TCP_LISTEN
+                    continue
+            else:
+                # Bound UDP listener = unconnected socket (remote address/port all zero)
+                if rport_h.strip("0") or raddr_h.strip("0"):
+                    continue
+            try:
+                port = int(lport_h, 16)
+            except ValueError:
+                continue
+            if not (0 < port <= 65535):
+                continue
+            bind = _format_proc_addr(laddr_h, v6)
+            if not bind or bind in LISTENING_PORTS_IGNORE_BINDS:
+                continue
+            owner = owners.get(inode)
+            pname = _pid_process_name(owner, name_cache) if owner else ""
+            entry = {"port": port, "proto": proto, "bind": bind,
+                     "service": _service_name_for_port(port, proto, pname), "process": pname}
+            _merge_listening_port(found, entry)
+    items = list(found.values())
+    items.sort(key=lambda x: (0 if x["proto"] == "tcp" else 1, 0 if x["port"] <= 1024 else 1, x["port"], x["bind"]))
+    return items[:LISTENING_PORTS_MAX]
 
 
 def _file_sig(path):
@@ -761,6 +946,11 @@ def monitor_once():
             hash_hits = detect_proxy_binary_hashes(procs)
             e["proxyProcesses"] = proc_hits
             e["proxyHashMatches"] = hash_hits
+            try:
+                e["listeningPorts"] = collect_listening_ports(cname, procs=procs)
+                e["listeningPortsAt"] = now_iso
+            except Exception as lpe:  # noqa
+                sys.stderr.write("[listening-ports] %s: %s\n" % (cname, lpe))
             suspend_flags, suspend_reasons = [], []
             warn_flags, warn_reasons = [], []
             if proc_hits:
@@ -836,6 +1026,13 @@ def monitor_once():
     for iid, c in containers.items():
         if c["state"] == "running" and is_traffic_suspended(iid):
             stop_container_for_abuse(c["name"])
+    # stopped containers have no open ports inside their network namespace
+    for iid, c in containers.items():
+        if c["state"] != "running":
+            e = traffic_ensure(iid)
+            if e.get("listeningPorts"):
+                e["listeningPorts"] = []
+            e["listeningPortsAt"] = now_iso
     # prune stored port rules of containers removed outside the agent, then reconcile iptables
     try:
         with _PORTS_LOCK:
@@ -1841,6 +2038,14 @@ def docker_status(cname):
     res["trafficStatus"] = (t.get("status") if t else None) or "normal"
     res["trafficReason"] = (t.get("reason") if t else None) or None
     res["traffic"] = t
+    if iid:
+        with _TRAFFIC_LOCK:
+            te = _TRAFFIC.get(iid) or {}
+        res["listeningPorts"] = [dict(x) for x in (te.get("listeningPorts") or []) if isinstance(x, dict)]
+        res["listeningPortsAt"] = te.get("listeningPortsAt")
+    else:
+        res["listeningPorts"] = []
+        res["listeningPortsAt"] = None
     try:
         res["ubuntuToolsInstalled"] = ubuntu_tools_installed(iid or cname, cname)
     except Exception:
