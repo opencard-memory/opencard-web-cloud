@@ -25,7 +25,7 @@
 # 전체(프로그램별 최근 2~3개 릴리스, 약 1GB 다운로드) — 권장: 필요할 때 수동 실행
 sudo /usr/local/sbin/update-proxy-hashes.py
 
-# 저부하: 프로그램별 최신 릴리스만 (약 100~200MB)
+# 저부하: 프로그램별 최신 릴리스만 (약 400~500MB — mihomo 5종 변형 포함)
 sudo /usr/local/sbin/update-proxy-hashes.py --latest
 
 # 결과 미리보기(파일 미기록)
