@@ -565,7 +565,9 @@ class Collector:
             self.sources.append({"program": "clash", "repo": "hub.docker.com/r/dreamacro/clash", "releases": tags[:got], "hashes": got, "kind": "official-docker-image"})
 
     def collect_alpine(self):
-        repos = ALPINE_REPOS[:1] if self.latest_only else ALPINE_REPOS
+        # Alpine indexes/packages are small (a few MB) and keep ss-server/xray coverage,
+        # so all configured repos are always checked even in --latest mode.
+        repos = ALPINE_REPOS
         total = 0
         for br, repo in repos:
             url = "https://dl-cdn.alpinelinux.org/alpine/%s/%s/x86_64/APKINDEX.tar.gz" % (br, repo)
@@ -699,14 +701,16 @@ def main():
         log("failures: %d (first: %s)" % (len(c.failures), c.failures[0]))
     if args.dry_run:
         return 0
-    if db["count"] < 10 or (c.failures and not args.allow_partial and db["count"] < 50):
-        log("refusing to write: too few hashes or too many failures (existing DB kept)")
+    min_count = 20 if args.latest else 40
+    if db["count"] < min_count or (c.failures and not args.allow_partial and db["count"] < min_count + 10):
+        log("refusing to write: too few hashes (%d < %d) or too many failures (existing DB kept)" % (db["count"], min_count))
         return 1
-    # If an existing DB is present and new count is suspiciously smaller, keep both via .bak
+    # If an existing DB is present and new count is suspiciously smaller (e.g. total failure),
+    # refuse to shrink; a normal --latest refresh (~half the full DB) is allowed. Keep .bak.
     if os.path.exists(args.output):
         try:
             old = json.load(open(args.output, encoding="utf-8"))
-            if int(old.get("count", 0)) > db["count"] * 2 and not args.allow_partial:
+            if int(old.get("count", 0)) > max(db["count"] * 3, 40) and not args.allow_partial:
                 log("refusing to shrink DB from %s to %s (use --allow-partial to override)" % (old.get("count"), db["count"]))
                 return 1
         except Exception:
