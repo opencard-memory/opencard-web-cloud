@@ -2328,6 +2328,145 @@ def docker_status(cname):
     return res
 
 
+# ---------- OpenCard Cloud: hostname / green prompt / first user account (new instances) ----------
+OPENCARD_PLAN_SLUG = os.environ.get("AGENT_PLAN_SLUG", "nano")
+OPENCARD_HOST_PREFIX = os.environ.get("AGENT_HOSTNAME_PREFIX", "opencard-web-cloud-")
+OPENCARD_PROMPT_FILE = "/etc/profile.d/90-opencard-prompt.sh"
+OPENCARD_PROMPT_SH = (
+    "_oc_green=$(printf '\\033[01;32m')\n"
+    "_oc_blue=$(printf '\\033[01;34m')\n"
+    "_oc_reset=$(printf '\\033[00m')\n"
+    "PS1=\"${_oc_green}\\u@\\h${_oc_reset}:${_oc_blue}\\w${_oc_reset}\\$ \"\n"
+    "export PS1\n"
+    "unset _oc_green _oc_blue _oc_reset\n"
+)
+OPENCARD_RESERVED_USERS = {
+    "root", "daemon", "bin", "sys", "adm", "tty", "disk", "lp", "mail", "news", "uucp", "operator", "man",
+    "postmaster", "sshd", "nobody", "apk", "sudo", "wheel", "guest", "shutdown", "halt", "sync", "ftp", "cron",
+    "games", "ntp", "oc",
+}
+
+
+def opencard_plan_slug(body=None):
+    slug = str((body or {}).get("planSlug") or OPENCARD_PLAN_SLUG or "nano").strip().lower()
+    slug = re.sub(r"[^a-z0-9-]", "-", slug).strip("-") or "nano"
+    return slug[:32]
+
+
+def opencard_container_hostname(body=None):
+    return (OPENCARD_HOST_PREFIX + opencard_plan_slug(body))[:63]
+
+
+def opencard_normalize_username(raw, fallback="user"):
+    """Safe POSIX username from the user-chosen instance name (lowercase, [a-z0-9_-], reserved blocked)."""
+    s = re.sub(r"[^a-z0-9_-]", "", str(raw or "").strip().lower())
+    if not s or not re.match(r"^[a-z_]", s):
+        s = ("u" + s) if s else fallback
+    s = s[:24].rstrip("-_")
+    if len(s) < 2:
+        s = fallback
+    if s in OPENCARD_RESERVED_USERS or s.startswith("oc-"):
+        s = (s[:19] + "-user")[:24]
+    if not re.match(r"^[a-z_][a-z0-9_-]{1,23}$", s):
+        s = fallback
+    return s
+
+
+def container_login_user(cname):
+    """Login user for new-style instances (label); empty for legacy instances (root login kept)."""
+    rc, out, _ = sh(daemon_for(cname) + ["inspect", "-f", '{{index .Config.Labels "opencard.cloud.login_user"}}', cname], timeout=10)
+    u = (out or "").strip()
+    return u if re.match(r"^[a-z_][a-z0-9_-]{1,23}$", u) else ""
+
+
+def _oc_exec(cname, script, input_text=None, timeout=30, user=None, daemon_prefix=None):
+    cmd = (daemon_prefix or daemon_for(cname)) + ["exec", "-i"]
+    if user:
+        cmd += ["-u", user, "-e", "HOME=/home/" + user, "-w", "/home/" + user]
+    cmd += [cname, "/bin/sh", "-c", script]
+    return sh(cmd, input_text=input_text, timeout=timeout)
+
+
+def _oc_write_prompt(cname, daemon_prefix=None):
+    return _oc_exec(cname, "cat > " + OPENCARD_PROMPT_FILE + " && chmod 644 " + OPENCARD_PROMPT_FILE,
+                    input_text=OPENCARD_PROMPT_SH, timeout=15, daemon_prefix=daemon_prefix)
+
+
+def apply_container_hostname(iid, set_uts=True, daemon_prefix=None):
+    """Set container hostname to opencard-web-cloud-<plan> without restarting (new + existing)."""
+    cname = container_name(iid)
+    dp = daemon_prefix or daemon_for(cname)
+    meta = container_meta(cname)
+    if meta is None or not meta.get("running"):
+        return {"ok": False, "reason": "not_running"}
+    chost = opencard_container_hostname()
+    if set_uts:
+        rc, pid, _ = sh(dp + ["inspect", "-f", "{{.State.Pid}}", cname], timeout=10)
+        pid = (pid or "").strip()
+        if pid.isdigit() and pid != "0":
+            sh(["nsenter", "-t", pid, "-u", "hostname", chost], timeout=10)
+    script = (
+        "printf '%s\\n' " + chost + " > /etc/hostname 2>/dev/null || true; "
+        "{ grep -v '^127\\.0\\.1\\.1' /etc/hosts 2>/dev/null; printf '127.0.1.1 %s\\n' " + chost + "; } > /tmp/.oc_hosts 2>/dev/null && cat /tmp/.oc_hosts > /etc/hosts 2>/dev/null || true; "
+        "rm -f /tmp/.oc_hosts 2>/dev/null || true"
+    )
+    _oc_exec(cname, script, timeout=10, daemon_prefix=dp)
+    _oc_write_prompt(cname, daemon_prefix=dp)
+    return {"ok": True, "hostname": chost}
+
+
+def reconcile_hostname_all():
+    """Re-apply plan hostname + green prompt to every running OpenCard container (idempotent)."""
+    done = 0
+    for dp in (["docker"], hdd_docker()):
+        rc, out, _ = sh(dp + ["ps", "-a", "--filter", "label=opencard.cloud.instance", "--format", '{{.Label "opencard.cloud.instance"}}'], timeout=15)
+        if rc != 0:
+            continue
+        for line in (out or "").splitlines():
+            iid = line.strip()
+            if not iid or not ID_RE.match(iid):
+                continue
+            try:
+                r = apply_container_hostname(iid, daemon_prefix=dp)
+                if r and r.get("ok"):
+                    done += 1
+            except Exception as e:  # noqa
+                sys.stderr.write("[hostname] reconcile %s failed: %s\n" % (iid, e))
+    return done
+
+
+def setup_new_instance_login(cname, username, password, ssh_keys):
+    """New instances only: normal user + sudo(NOPASSWD) + green prompt + PermitRootLogin no (persisted)."""
+    dp = daemon_for(cname)
+    # 1) sudo package (forced install)
+    rc, out, err = _oc_exec(cname, "command -v sudo >/dev/null 2>&1 || apk add --no-cache sudo >/dev/null 2>&1; command -v sudo >/dev/null 2>&1 && echo SUDO_OK || echo SUDO_MISSING", timeout=120, daemon_prefix=dp)
+    sudo_installed = "SUDO_OK" in (out or "")
+    # 2) normal user account
+    rc, out, err = _oc_exec(cname, "id " + username + " >/dev/null 2>&1 || adduser -D -s /bin/sh " + username, timeout=25, daemon_prefix=dp)
+    if rc != 0:
+        raise RuntimeError("failed to create user %s: %s" % (username, (err or out or "")[-200:]))
+    # 3) password for user + root (same one-time password the console shows)
+    rc, out, err = sh(dp + ["exec", "-i", cname, "chpasswd"], input_text=("%s:%s\nroot:%s\n" % (username, password, password)), timeout=20)
+    if rc != 0:
+        raise RuntimeError("failed to set user password: " + (err or "")[-150:])
+    # 4) sudoers: NOPASSWD ALL (so sudo -i goes straight to root from the web console / SSH)
+    _oc_exec(cname, "mkdir -p /etc/sudoers.d && printf '%s\\n' '" + username + " ALL=(ALL) NOPASSWD: ALL' > /etc/sudoers.d/90-opencard-" + username + " && chmod 440 /etc/sudoers.d/90-opencard-" + username, timeout=15, daemon_prefix=dp)
+    # 5) authorized_keys for the normal user
+    if ssh_keys:
+        keytext = "\n".join(ssh_keys) + "\n"
+        _oc_exec(cname, "mkdir -p /home/" + username + "/.ssh && chmod 700 /home/" + username + "/.ssh && cat > /home/" + username + "/.ssh/authorized_keys && chmod 600 /home/" + username + "/.ssh/authorized_keys && chown -R " + username + ":" + username + " /home/" + username + "/.ssh", input_text=keytext, timeout=15, daemon_prefix=dp)
+    # 6) PermitRootLogin no for live sshd + entrypoint (entrypoint rewrites sshd_config on every start)
+    _oc_exec(cname, (
+        "sed -i -E 's/^#?PermitRootLogin.*/PermitRootLogin no/' /etc/ssh/sshd_config; "
+        "grep -q '^PermitRootLogin' /etc/ssh/sshd_config || echo 'PermitRootLogin no' >> /etc/ssh/sshd_config; "
+        "if [ -f /entrypoint.sh ]; then sed -i 's/PermitRootLogin yes/PermitRootLogin no/g' /entrypoint.sh; fi; "
+        "for p in $(pidof sshd 2>/dev/null); do kill -HUP $p 2>/dev/null || true; done; echo SSH_PATCHED"
+    ), timeout=20, daemon_prefix=dp)
+    # 7) green prompt
+    _oc_write_prompt(cname, daemon_prefix=dp)
+    return {"ok": True, "username": username, "sudoInstalled": sudo_installed}
+
+
 def create_instance(body):
     iid = str(body.get("id") or "").strip()
     name = str(body.get("name") or "").strip().lower()
@@ -2384,6 +2523,9 @@ def create_instance(body):
     if not valid_ipv6_address(ipv6_addr):
         ipv6_addr = ""
 
+    plan_slug = opencard_plan_slug(body)
+    container_host = opencard_container_hostname(body)
+    login_user = opencard_normalize_username(body.get("username") or name)
     cname = container_name(iid)
     if container_exists(cname):
         raise RuntimeError("container already exists")
@@ -2405,7 +2547,7 @@ def create_instance(body):
         ensure_network()
     cmd = dp + [
         "run", "-d", "--name", cname,
-        "--hostname", f"{name}.{domain}",
+        "--hostname", container_host,
         "--network", net,
         "--cpus", str(cpu),
         "--memory", f"{memory_mb}m",
@@ -2424,6 +2566,9 @@ def create_instance(body):
         "--label", f"opencard.cloud.domain_enabled={'true' if domain_enabled else 'false'}",
         "--label", f"opencard.cloud.subdomain={subdomain}",
         "--label", f"opencard.cloud.ipv6={ipv6_addr}",
+        "--label", f"opencard.cloud.hostname={container_host}",
+        "--label", f"opencard.cloud.login_user={login_user}",
+        "--label", f"opencard.cloud.plan_slug={plan_slug}",
         "-p", f"{ssh_port}:22",
         "-p", f"127.0.0.1:{http_port}:80",
         "-e", f"INSTANCE_NAME={name}",
@@ -2439,6 +2584,15 @@ def create_instance(body):
         sh(dp + ["rm", "-f", cname])
         raise RuntimeError("failed to set root password: " + err[-200:])
     ssh_keys = _clean_ssh_keys(body.get("sshPublicKeys") or body.get("sshKeys"))
+    try:
+        setup_new_instance_login(cname, login_user, root_pw, ssh_keys)
+    except Exception as e:
+        sh(dp + ["rm", "-f", cname])
+        raise RuntimeError("failed to configure login user: " + str(e)[-200:])
+    try:
+        apply_container_hostname(iid, set_uts=False, daemon_prefix=dp)
+    except Exception as e:  # noqa
+        sys.stderr.write("[hostname] new instance %s failed: %s\n" % (iid, e))
     ssh_keys_ok = True
     if ssh_keys:
         rcK, _, errK = _write_authorized_keys(cname, ssh_keys)
@@ -2494,6 +2648,8 @@ def create_instance(body):
     st["ipv6Address"] = ipv6_addr or None
     st["domainEnabled"] = bool(domain_enabled)
     st["subdomain"] = subdomain if domain_enabled else None
+    st["sshUser"] = login_user
+    st["containerHostname"] = container_host
     return st
 
 
@@ -2524,6 +2680,10 @@ def start_instance(iid, bandwidth=10):
     rc, out, err = sh(daemon_for(cname) + ["start", cname], timeout=45)
     if rc != 0:
         raise RuntimeError("docker start failed: " + (err or out)[-300:])
+    try:
+        apply_container_hostname(iid)
+    except Exception as e:  # noqa
+        sys.stderr.write("[hostname] start %s failed: %s\n" % (iid, e))
     apply_tc(cname, bandwidth)
     apply_instance_ipv6(iid)
     sync_port_rules(force=True)
@@ -2557,6 +2717,10 @@ def restart_instance(iid, bandwidth=10):
     rc, out, err = sh(daemon_for(cname) + ["restart", "-t", "5", cname], timeout=60)
     if rc != 0:
         raise RuntimeError("docker restart failed: " + (err or out)[-300:])
+    try:
+        apply_container_hostname(iid)
+    except Exception as e:  # noqa
+        sys.stderr.write("[hostname] restart %s failed: %s\n" % (iid, e))
     apply_tc(cname, bandwidth)
     apply_instance_ipv6(iid)
     sync_port_rules(force=True)
@@ -2972,7 +3136,12 @@ def exec_command(iid, command):
     if not isinstance(command, str) or not command.strip() or len(command) > 4000:
         raise ValueError("invalid command")
     try:
-        p = subprocess.run(daemon_for(cname) + ["exec", cname, "/bin/sh", "-c", command], capture_output=True, text=True, timeout=20)
+        login_user = container_login_user(cname)
+        ec = daemon_for(cname) + ["exec"]
+        if login_user:
+            ec += ["-u", login_user, "-e", "HOME=/home/" + login_user, "-w", "/home/" + login_user]
+        ec += [cname, "/bin/sh", "-c", command]
+        p = subprocess.run(ec, capture_output=True, text=True, timeout=20)
         out, err, rc = p.stdout or "", p.stderr or "", p.returncode
     except subprocess.TimeoutExpired as e:
         out = (e.stdout or "") if isinstance(e.stdout, str) else ""
@@ -3014,7 +3183,9 @@ def reset_root_password(iid, root_pw):
         raise RuntimeError("instance is not running")
     if not isinstance(root_pw, str) or not (8 <= len(root_pw) <= 128) or not re.match(r"^[A-Za-z0-9!@#%^&*_.+-]+$", root_pw):
         raise ValueError("invalid rootPassword")
-    rc, _, err = sh(daemon_for(cname) + ["exec", "-i", cname, "chpasswd"], input_text=f"root:{root_pw}\n", timeout=20)
+    login_user = container_login_user(cname)
+    payload = f"root:{root_pw}\n" + ((f"{login_user}:{root_pw}\n") if login_user else "")
+    rc, _, err = sh(daemon_for(cname) + ["exec", "-i", cname, "chpasswd"], input_text=payload, timeout=20)
     if rc != 0:
         raise RuntimeError("failed to set root password: " + err[-200:])
     return {"ok": True}
@@ -3049,12 +3220,17 @@ def _clean_ssh_keys(keys):
 
 def _write_authorized_keys(cname, keys):
     content = ("\n".join(keys) + "\n") if keys else ""
-    return sh(
+    rc, out, err = sh(
         daemon_for(cname) + ["exec", "-i", cname, "/bin/sh", "-c",
          "mkdir -p /root/.ssh && chmod 700 /root/.ssh && cat > /root/.ssh/authorized_keys && "
          "chmod 600 /root/.ssh/authorized_keys && chown -R root:root /root/.ssh"],
         input_text=content, timeout=20
     )
+    if rc == 0:
+        login_user = container_login_user(cname)
+        if login_user:
+            _oc_exec(cname, "mkdir -p /home/" + login_user + "/.ssh && chmod 700 /home/" + login_user + "/.ssh && cat > /home/" + login_user + "/.ssh/authorized_keys && chmod 600 /home/" + login_user + "/.ssh/authorized_keys && chown -R " + login_user + ":" + login_user + " /home/" + login_user + "/.ssh", input_text=content, timeout=15)
+    return rc, out, err
 
 
 def set_instance_ssh_keys(iid, keys):
@@ -3490,6 +3666,11 @@ def main():
         reconcile_ipv6_all()
     except Exception as e:  # noqa
         sys.stderr.write("ipv6 initial reconcile failed: %s\n" % e)
+    try:
+        n = reconcile_hostname_all()
+        sys.stderr.write("[hostname] initial reconcile applied to %d container(s)\n" % n)
+    except Exception as e:  # noqa
+        sys.stderr.write("hostname initial reconcile failed: %s\n" % e)
     threading.Thread(target=monitor_loop, name="traffic-monitor", daemon=True).start()
     srv = ThreadingHTTPServer((LISTEN, PORT), Handler)
     srv.daemon_threads = True
