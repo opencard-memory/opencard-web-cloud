@@ -10,6 +10,7 @@
 #   HE_ROUTED48=2001:470:abcd::/48       # (선택) HE Routed /48 전체 — 컨테이너 풀은 이 /48 전체에서 배정 가능
 #   HE_TUNNEL_ID=1234567                 # (선택) Advanced > Update URL용 Tunnel ID (엔드포인트 자동 갱신)
 #   HE_UPDATE_KEY=xxxxxxxxxxxxxxxx       # (선택) Update Key (https://ipv4.tunnelbroker.net/nic/update?...)
+#   HE_USERNAME=opencarduk               # (선택/필수: update 사용 시) HE 계정 사용자명 — 없으면 update가 HTTP 401
 #   HE_LOCAL_IPV4=                        # (선택) 비우면 커널이 현재 공인 IPv4 자동 선택 (유동 IP 변경에 자동 적응)
 set -u
 CONF=/etc/opencard-cloud-he.conf
@@ -17,7 +18,7 @@ PREFIXES_FILE=/etc/opencard-cloud-ipv6-prefixes.conf
 HOST_SCRIPT=/usr/local/sbin/opencard-cloud-ipv6-host.sh
 DEV=he6
 TABLE=51910
-HE_SERVER_IPV4=""; HE_CLIENT_IPV6=""; HE_PREFIX=""; HE_ROUTED48=""; HE_TUNNEL_ID=""; HE_UPDATE_KEY=""; HE_LOCAL_IPV4=""
+HE_SERVER_IPV4=""; HE_CLIENT_IPV6=""; HE_PREFIX=""; HE_ROUTED48=""; HE_TUNNEL_ID=""; HE_UPDATE_KEY=""; HE_USERNAME=""; HE_LOCAL_IPV4=""
 [ -f "$CONF" ] && . "$CONF"
 POOL_PREFIX="${HE_ROUTED48:-$HE_PREFIX}"
 if [ -z "$HE_SERVER_IPV4" ] || [ -z "$HE_PREFIX" ] || [ -z "$HE_CLIENT_IPV6" ]; then
@@ -48,8 +49,9 @@ case "$1" in
     ;;
   update-endpoint)
     # 함안 유동 IPv4가 바뀌면 HE 터널 엔드포인트를 자동 갱신 (HE Update URL). systemd timer(5분)로 호출.
-    [ -n "$HE_TUNNEL_ID" ] && [ -n "$HE_UPDATE_KEY" ] || { echo "HE_TUNNEL_ID/HE_UPDATE_KEY not configured"; exit 0; }
-    curl -fsS --max-time 15 "https://ipv4.tunnelbroker.net/nic/update?hostname=${HE_TUNNEL_ID}&password=${HE_UPDATE_KEY}"; echo
+    [ -n "$HE_TUNNEL_ID" ] && [ -n "$HE_UPDATE_KEY" ] && [ -n "$HE_USERNAME" ] || { echo "HE_TUNNEL_ID/HE_UPDATE_KEY/HE_USERNAME not configured"; exit 0; }
+    # HE 실측(2026-12-31): username 쿼리 파라미터가 없으면 HTTP 401. username=계정명 + hostname=TunnelID + password=UpdateKey → 200 "nochg <ip>"
+    curl -fsS --max-time 15 "https://ipv4.tunnelbroker.net/nic/update?username=${HE_USERNAME}&hostname=${HE_TUNNEL_ID}&password=${HE_UPDATE_KEY}"; echo
     ;;
   status)
     ip tunnel show $DEV 2>/dev/null || true
