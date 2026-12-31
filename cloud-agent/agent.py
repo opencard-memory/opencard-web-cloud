@@ -13,6 +13,7 @@ OpenCard Web Cloud Host Agent (compute host: opencard / opencard.duckdns.org)
 """
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -164,6 +165,238 @@ _UT_STATE = {}
 _STORAGE_LOCK = threading.Lock()
 _STORAGE = {}
 
+# ---------------- Dedicated public IPv6 per instance (Oracle dc01 relay) ----------------
+# Every instance gets its own globally routable IPv6 address from the Oracle dc01 relay
+# prefix. The dc01 side forwards the prefix to this host over the wg tunnel "oc6" (Tailscale
+# transport); this agent assigns the /128 inside the container netns, adds the host route
+# to the container's veth and the permanent neighbor entries (no NDP dependency on bridges).
+IPV6_NET = ipaddress.ip_network(os.environ.get("AGENT_IPV6_PREFIX", "2603:c023:18:8bff:cafe::/112"))
+IPV6_PREFIX_STR = str(IPV6_NET)
+IPV6_STATE_FILE = os.environ.get("AGENT_IPV6_STATE_FILE", "/opt/opencard-cloud-agent/ipv6-state.json")
+# Ports whose being listened on (or mass outbound use) marks the instance for close monitoring.
+IPV6_SENSITIVE_PORTS = tuple(int(x) for x in os.environ.get("AGENT_IPV6_SENSITIVE_PORTS", "25,465,587,53,123,161,1900,5353,389,3389").split(",") if x.strip().isdigit())
+IPV6_SENSITIVE_OUT_PORTS = tuple(int(x) for x in os.environ.get("AGENT_IPV6_SENSITIVE_OUT_PORTS", "25,465,587,53").split(",") if x.strip().isdigit())
+IPV6_SENSITIVE_OUT_WARN = max(1, int(os.environ.get("AGENT_IPV6_SENSITIVE_OUT_WARN", "10")))
+_IPV6_LOCK = threading.RLock()
+_IPV6 = {}          # iid -> "2603:...:cafe::xxxx"
+
+
+def valid_ipv6_address(a):
+    """Any global unicast IPv6 (Oracle dc01 /112 pool or HE tunnel /48 routed prefix)."""
+    try:
+        ip = ipaddress.IPv6Address(str(a or "").strip().lower())
+    except Exception:
+        return False
+    if ip.is_multicast or ip.is_loopback or ip.is_link_local or ip.is_unspecified:
+        return False
+    if ip in ipaddress.ip_network("fc00::/7") or ip in ipaddress.ip_network("fe80::/10"):
+        return False
+    return ip.is_global
+
+
+def load_ipv6_state():
+    try:
+        with open(IPV6_STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return
+    except Exception as e:  # noqa
+        sys.stderr.write("ipv6 state load failed: %s\n" % e)
+        return
+    if not isinstance(data, dict):
+        return
+    with _IPV6_LOCK:
+        for iid, addr in data.items():
+            if isinstance(iid, str) and ID_RE.match(iid) and valid_ipv6_address(addr):
+                _IPV6[iid] = str(addr).strip().lower()
+
+
+def save_ipv6_state():
+    with _IPV6_LOCK:
+        data = dict(_IPV6)
+    try:
+        d = os.path.dirname(IPV6_STATE_FILE)
+        if d and not os.path.isdir(d):
+            os.makedirs(d, exist_ok=True)
+        tmp = IPV6_STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2, sort_keys=True)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, IPV6_STATE_FILE)
+    except Exception as e:  # noqa
+        sys.stderr.write("ipv6 state save failed: %s\n" % e)
+
+
+def _ipv6_runtime(iid):
+    """Resolve container netns pid, container MAC, host veth, bridge LL address/MAC."""
+    cname = container_name(iid)
+    dp = daemon_for(cname)
+    rc, pid, _ = sh(dp + ["inspect", "-f", "{{.State.Pid}}", cname], timeout=10)
+    pid = (pid or "").strip()
+    if rc != 0 or not pid.isdigit() or pid == "0":
+        return None
+    rc, out, _ = sh(["nsenter", "-t", pid, "-n", "ip", "-o", "link", "show", "eth0"], timeout=10)
+    m = re.search(r"eth0@if(\d+)", out)
+    mm = re.search(r"link/ether ([0-9a-fA-F:]{17})", out)
+    if rc != 0 or not m or not mm:
+        return None
+    iflink, cmac = m.group(1), mm.group(1).lower()
+    veth = host_veth_for(cname)
+    if not veth:
+        rc2, out2, _ = sh(["ip", "-o", "link"], timeout=10)
+        for line in out2.splitlines():
+            m2 = re.match(r"^(\d+):\s+([^:@\s]+)", line)
+            if m2 and m2.group(1) == iflink:
+                veth = m2.group(2)
+                break
+    if not veth:
+        return None
+    ip = container_ip(iid) or ""
+    br = HDD_BRIDGE if ip.startswith("172.31.251.") else "br-cloud"
+    rc, out, _ = sh(["ip", "-6", "addr", "show", "dev", br, "scope", "link"], timeout=10)
+    mb = re.search(r"inet6 ([0-9a-f:]+)/", out)
+    if not mb:
+        return None
+    rc, macout, _ = sh(["cat", "/sys/class/net/%s/address" % br], timeout=10)
+    return {"pid": pid, "cmac": cmac, "veth": veth, "bridge": br, "brll": mb.group(1), "brmac": (macout or "").strip().lower()}
+
+
+def _ipv6_remove_host_route(addr, veth=None):
+    if veth:
+        sh(["ip", "-6", "neigh", "del", addr, "dev", veth], timeout=10)
+        sh(["ip", "-6", "route", "del", addr + "/128", "dev", veth], timeout=10)
+
+
+def apply_instance_ipv6(iid, address=None):
+    """Assign the instance IPv6 /128 inside the container netns and host route/neigh."""
+    with _IPV6_LOCK:
+        addr = (address or _IPV6.get(iid) or "").strip().lower()
+    if not valid_ipv6_address(addr):
+        return {"ok": False, "error": "invalid_address"}
+    rt = _ipv6_runtime(iid)
+    if not rt:
+        return {"ok": True, "applied": False, "running": False, "address": addr}
+    errs = []
+    p = rt["pid"]
+    cmds = [
+        ["nsenter", "-t", p, "-n", "sysctl", "-qw", "net.ipv6.conf.eth0.disable_ipv6=0"],
+        ["nsenter", "-t", p, "-n", "ip", "-6", "addr", "replace", addr + "/128", "dev", "eth0", "nodad"],
+        ["nsenter", "-t", p, "-n", "ip", "-6", "route", "replace", "default", "via", rt["brll"], "dev", "eth0"],
+        ["nsenter", "-t", p, "-n", "ip", "-6", "neigh", "replace", rt["brll"], "dev", "eth0", "lladdr", rt["brmac"], "nud", "permanent"],
+        ["ip", "-6", "neigh", "replace", addr, "dev", rt["veth"], "lladdr", rt["cmac"], "nud", "permanent"],
+        ["ip", "-6", "route", "replace", addr + "/128", "dev", rt["veth"]],
+    ]
+    for c in cmds:
+        rc, o, e = sh(c, timeout=15)
+        if rc != 0:
+            errs.append("%s: %s" % (" ".join(c[-5:]), (e or o)[-140:]))
+    return {"ok": not errs, "applied": not errs, "running": True, "address": addr, "veth": rt["veth"], "errors": errs}
+
+
+def remove_instance_ipv6(iid, address=None, drop_state=True):
+    with _IPV6_LOCK:
+        addr = (address or _IPV6.get(iid) or "").strip().lower()
+        if drop_state:
+            _IPV6.pop(iid, None)
+            save_ipv6_state()
+    if not valid_ipv6_address(addr):
+        return {"ok": True, "address": addr}
+    # Delete host route/neigh on whichever veth currently carries it.
+    rc, out, _ = sh(["ip", "-6", "route", "show", "exact", addr + "/128"], timeout=10)
+    m = re.search(r"dev\s+(\S+)", out or "")
+    if rc == 0 and m:
+        _ipv6_remove_host_route(addr, m.group(1))
+    return {"ok": True, "address": addr}
+
+
+def set_instance_ipv6(iid, address):
+    addr = str(address or "").strip().lower()
+    if not valid_ipv6_address(addr):
+        raise ValueError("invalid ipv6 address")
+    cname = container_name(iid)
+    if not container_exists(cname):
+        return None
+    with _IPV6_LOCK:
+        old = _IPV6.get(iid)
+        _IPV6[iid] = addr
+        save_ipv6_state()
+    if old and old != addr:
+        remove_instance_ipv6(iid, address=old, drop_state=False)
+    res = apply_instance_ipv6(iid, addr)
+    return {"ok": bool(res.get("ok")), "instanceId": iid, "ipv6Address": addr,
+            "applied": bool(res.get("applied")), "running": bool(res.get("running")), "errors": res.get("errors") or []}
+
+
+def sync_ipv6_assignments(assignments):
+    """Replace the address map with authoritative dc01 assignments and apply to running containers."""
+    clean = {}
+    for iid, addr in (assignments or {}).items():
+        if isinstance(iid, str) and ID_RE.match(iid) and valid_ipv6_address(addr):
+            clean[iid] = str(addr).strip().lower()
+    with _IPV6_LOCK:
+        removed = [a for k, a in _IPV6.items() if k not in clean]
+        _IPV6.clear()
+        _IPV6.update(clean)
+        save_ipv6_state()
+    for a in removed:
+        remove_instance_ipv6(None, address=a, drop_state=False)
+    results = {}
+    for iid in clean:
+        if container_exists(container_name(iid)) and container_is_running(iid):
+            r = apply_instance_ipv6(iid, clean[iid])
+            results[iid] = {"applied": bool(r.get("applied")), "errors": r.get("errors") or []}
+    return {"ok": True, "count": len(clean), "applied": results}
+
+
+def reconcile_ipv6_all():
+    """Re-apply IPv6 to running containers whose host /128 route disappeared (restart/reboot)."""
+    ok_r, routes, _ = sh(["ip", "-6", "route", "show"], timeout=10)
+    routes = routes or ""
+    with _IPV6_LOCK:
+        items = list(_IPV6.items())
+    for iid, addr in items:
+        try:
+            if (addr + " dev ") in routes or (addr + "/128 dev ") in routes:
+                continue
+            if not container_is_running(iid):
+                continue
+            r = apply_instance_ipv6(iid, addr)
+            sys.stderr.write("[ipv6] reconcile %s %s -> %s %s\n" % (iid, addr, r.get("applied"), r.get("errors")))
+        except Exception as ex:  # noqa
+            sys.stderr.write("[ipv6] reconcile error %s: %s\n" % (iid, ex))
+
+
+def container_outbound_sensitive(cname, pid=None):
+    """Count container outbound TCP sockets whose peer port is in IPV6_SENSITIVE_OUT_PORTS."""
+    if pid is None:
+        rc, pid, _ = sh(daemon_for(cname) + ["inspect", "-f", "{{.State.Pid}}", cname], timeout=10)
+        if rc != 0 or not str(pid).isdigit() or pid == "0":
+            return 0
+    rc, out, _ = sh(["nsenter", "-t", str(pid), "-n", "ss", "-Htn"], timeout=10)
+    if rc != 0:
+        return 0
+    states = ("ESTAB", "SYN-SENT", "SYN-RECV", "FIN-WAIT-1", "FIN-WAIT-2", "CLOSE-WAIT", "LAST-ACK", "TIME-WAIT", "CLOSING")
+    n = 0
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[0] not in states:
+            continue
+        laddr, lport = _split_hostport(parts[3])
+        paddr, pport = _split_hostport(parts[4])
+        if lport in ("22", "80"):
+            continue
+        if paddr in ("127.0.0.1", "::1", "::ffff:127.0.0.1") or laddr.startswith("127."):
+            continue
+        try:
+            if int(pport) in IPV6_SENSITIVE_OUT_PORTS:
+                n += 1
+        except (TypeError, ValueError):
+            continue
+    return n
+
 
 class InstanceSuspendedError(RuntimeError):
     pass
@@ -223,6 +456,8 @@ def _normalize_traffic(e):
         e["listeningPorts"] = []
     if "listeningPortsAt" not in e:
         e["listeningPortsAt"] = None
+    if not isinstance(e.get("sensitivePorts"), list):
+        e["sensitivePorts"] = []
     return e
 
 
@@ -232,7 +467,7 @@ def _default_traffic():
         "updatedAt": iso_now(), "rxBytes": None, "txBytes": None, "rxMbps": 0.0, "txMbps": 0.0,
         "connections": 0, "cpuPct": None, "cpuQuotaPct": None, "memBytes": None, "samples": 0,
         "proxyProcesses": [], "proxyHashMatches": [], "hourRxBytes": 0, "hourTxBytes": 0, "window": [],
-        "listeningPorts": [], "listeningPortsAt": None,
+        "listeningPorts": [], "listeningPortsAt": None, "sensitivePorts": [],
         "streaks": _default_streaks(), "_ts": None,
     }
 
@@ -256,7 +491,7 @@ def traffic_public(iid):
             "status", "reason", "flags", "suspendedAt", "warningAt", "updatedAt",
             "rxBytes", "txBytes", "rxMbps", "txMbps", "connections", "cpuPct",
             "cpuQuotaPct", "memBytes", "samples", "proxyProcesses", "proxyHashMatches",
-            "hourRxBytes", "hourTxBytes")}
+            "hourRxBytes", "hourTxBytes", "sensitivePorts")}
 
 
 def traffic_status(iid):
@@ -953,6 +1188,24 @@ def monitor_once():
                 sys.stderr.write("[listening-ports] %s: %s\n" % (cname, lpe))
             suspend_flags, suspend_reasons = [], []
             warn_flags, warn_reasons = [], []
+            # 민감·위험 포트(25/465/587/53/...) 리스닝 또는 다수 아웃바운드 → 집중 감시 경보
+            try:
+                sens = sorted({int(p.get("port")) for p in (e.get("listeningPorts") or [])
+                               if isinstance(p, dict) and int(p.get("port") or 0) in IPV6_SENSITIVE_PORTS})
+            except Exception:  # noqa
+                sens = []
+            e["sensitivePorts"] = sens
+            if sens:
+                warn_flags.append("sensitive_port")
+                warn_reasons.append("민감·위험 포트 열림(집중 감시): " + ", ".join(str(x) for x in sens))
+            try:
+                sens_out = container_outbound_sensitive(cname)
+            except Exception:  # noqa
+                sens_out = 0
+            if sens_out >= IPV6_SENSITIVE_OUT_WARN:
+                warn_flags.append("sensitive_outbound")
+                warn_reasons.append("민감 포트로 아웃바운드 연결 다수(집중 감시): %d개 (%s)" % (
+                    sens_out, ",".join(str(x) for x in IPV6_SENSITIVE_OUT_PORTS)))
             if proc_hits:
                 suspend_flags.append("abuse_proxy_process")
                 suspend_reasons.append("금지된 프록시·VPN 프로그램 실행 감지: %s (프로세스명 기준) — 이용약관 제5조 위반" % ", ".join(proc_hits))
@@ -1032,6 +1285,8 @@ def monitor_once():
             e = traffic_ensure(iid)
             if e.get("listeningPorts"):
                 e["listeningPorts"] = []
+            if e.get("sensitivePorts"):
+                e["sensitivePorts"] = []
             e["listeningPortsAt"] = now_iso
     # prune stored port rules of containers removed outside the agent, then reconcile iptables
     try:
@@ -1058,6 +1313,10 @@ def monitor_once():
         ensure_nginx_running()
     except Exception as ex:  # noqa
         sys.stderr.write("[nginx] monitor resync error: %s\n" % ex)
+    try:
+        reconcile_ipv6_all()
+    except Exception as ex:  # noqa
+        sys.stderr.write("[ipv6] monitor reconcile error: %s\n" % ex)
     try:
         prune_archives()
     except Exception as ex:  # noqa
@@ -1262,6 +1521,9 @@ def container_meta(cname):
         "domain": labels.get("opencard.cloud.domain") or DEFAULT_DOMAIN,
         "httpPort": int(labels.get("opencard.cloud.http_port") or 0),
         "running": bool((ins.get("State") or {}).get("Running")),
+        "domainEnabled": (labels.get("opencard.cloud.domain_enabled") or "true").strip().lower() != "false",
+        "subdomain": (labels.get("opencard.cloud.subdomain") or labels.get("opencard.cloud.name") or "").strip().lower(),
+        "ipv6Address": labels.get("opencard.cloud.ipv6") or "",
     }
 
 
@@ -1272,10 +1534,13 @@ def set_custom_domains(iid, domains):
         return None
     if not meta["name"]:
         raise RuntimeError("container metadata missing")
+    if meta.get("domainEnabled") is False:
+        return {"ok": True, "domains": [], "disabled": True, "webPort": web_port_for(iid),
+                "message": "domain is disabled for this instance (created without domain)"}
     ip = container_ip(iid)
     if not ip:
         raise RuntimeError("container network address not found")
-    ok, err = write_nginx_conf(iid, meta["name"], ip, web_port_for(iid), meta["domain"], domains)
+    ok, err = write_nginx_conf(iid, meta.get("subdomain") or meta["name"], ip, web_port_for(iid), meta["domain"], domains)
     if not ok:
         raise RuntimeError("nginx config test failed: " + err[-200:])
     return {"ok": True, "domains": domains or [], "webPort": web_port_for(iid)}
@@ -1694,6 +1959,11 @@ def set_instance_web_port(iid, web_port):
         raise RuntimeError("container network address not found")
     if not meta["name"]:
         raise RuntimeError("container metadata missing")
+    if meta.get("domainEnabled") is False:
+        with _PORTS_LOCK:
+            _WEB_PORTS[iid] = wp
+        save_ports_state()
+        return {"ok": True, "webPort": wp, "upstream": "%s:%d" % (ip, wp), "domainEnabled": False}
     path = os.path.join(NGINX_CONF_DIR, f"cloud-{iid}.conf")
     old = None
     try:
@@ -1701,7 +1971,7 @@ def set_instance_web_port(iid, web_port):
     except OSError:
         pass
     domains = _read_custom_domains_from_conf(iid)
-    ok, err = write_nginx_conf(iid, meta["name"], ip, wp, meta["domain"], domains)
+    ok, err = write_nginx_conf(iid, meta.get("subdomain") or meta["name"], ip, wp, meta["domain"], domains)
     if not ok:
         if old is not None:
             try:
@@ -1819,6 +2089,8 @@ def ensure_nginx_running():
             meta = container_meta(cname)
             if not meta or not meta.get("name") or not meta.get("running"):
                 continue
+            if meta.get("domainEnabled") is False:
+                continue
             ip = container_ip(iid)
             if not ip:
                 continue
@@ -1832,7 +2104,7 @@ def ensure_nginx_running():
             if want in cur:
                 continue
             domains = _read_custom_domains_from_conf(iid)
-            ok, err = write_nginx_conf(iid, meta["name"], ip, wp, meta["domain"], domains)
+            ok, err = write_nginx_conf(iid, meta.get("subdomain") or meta["name"], ip, wp, meta["domain"], domains)
             sys.stderr.write("[nginx] resynced %s upstream -> %s:%d ok=%s %s\n" % (iid, ip, wp, ok, err))
         except Exception as ex:  # noqa
             sys.stderr.write("[nginx] resync error for %s: %s\n" % (iid, ex))
@@ -2034,6 +2306,9 @@ def docker_status(cname):
             smb = _STORAGE.get(iid)
         if smb:
             res["diskMb"] = int(smb)
+    with _IPV6_LOCK:
+        res["ipv6Address"] = (_IPV6.get(iid) if iid else None) or None
+    res["ipv6Enabled"] = True
     t = traffic_public(iid) if iid else None
     res["trafficStatus"] = (t.get("status") if t else None) or "normal"
     res["trafficReason"] = (t.get("reason") if t else None) or None
@@ -2101,6 +2376,13 @@ def create_instance(body):
     use_hdd = disk_mb <= HDD_DISK_MAX_MB
     dp = hdd_docker() if use_hdd else ["docker"]
     net = HDD_NETWORK if use_hdd else NETWORK
+    domain_enabled = body.get("domainEnabled") is not False
+    subdomain = str(body.get("subdomain") or name).strip().lower()
+    if not NAME_RE.match(subdomain):
+        subdomain = name
+    ipv6_addr = str(body.get("ipv6Address") or "").strip().lower()
+    if not valid_ipv6_address(ipv6_addr):
+        ipv6_addr = ""
 
     cname = container_name(iid)
     if container_exists(cname):
@@ -2139,6 +2421,9 @@ def create_instance(body):
         "--label", f"opencard.cloud.domain={domain}",
         "--label", f"opencard.cloud.ssh_port={ssh_port}",
         "--label", f"opencard.cloud.http_port={http_port}",
+        "--label", f"opencard.cloud.domain_enabled={'true' if domain_enabled else 'false'}",
+        "--label", f"opencard.cloud.subdomain={subdomain}",
+        "--label", f"opencard.cloud.ipv6={ipv6_addr}",
         "-p", f"{ssh_port}:22",
         "-p", f"127.0.0.1:{http_port}:80",
         "-e", f"INSTANCE_NAME={name}",
@@ -2168,9 +2453,15 @@ def create_instance(body):
             _PORTS[iid] = []
             _WEB_PORTS[iid] = DEFAULT_WEB_PORT
         save_ports_state()
-        ok, err = write_nginx_conf(iid, name, ip, DEFAULT_WEB_PORT, domain, body.get("domains") or [])
-        if not ok:
-            raise RuntimeError("nginx config test failed: " + err[-200:])
+        if ipv6_addr:
+            with _IPV6_LOCK:
+                _IPV6[iid] = ipv6_addr
+                save_ipv6_state()
+            apply_instance_ipv6(iid)
+        if domain_enabled:
+            ok, err = write_nginx_conf(iid, subdomain, ip, DEFAULT_WEB_PORT, domain, body.get("domains") or [])
+            if not ok:
+                raise RuntimeError("nginx config test failed: " + err[-200:])
     except Exception as e:  # noqa
         sh(dp + ["rm", "-f", cname])
         remove_nginx_conf(iid)
@@ -2200,6 +2491,9 @@ def create_instance(body):
             st["ubuntuToolsInstalled"] = False
             st["ubuntuToolsError"] = str(e)
     st["sshKeysInjected"] = len(ssh_keys) if ssh_keys_ok else 0
+    st["ipv6Address"] = ipv6_addr or None
+    st["domainEnabled"] = bool(domain_enabled)
+    st["subdomain"] = subdomain if domain_enabled else None
     return st
 
 
@@ -2231,6 +2525,7 @@ def start_instance(iid, bandwidth=10):
     if rc != 0:
         raise RuntimeError("docker start failed: " + (err or out)[-300:])
     apply_tc(cname, bandwidth)
+    apply_instance_ipv6(iid)
     sync_port_rules(force=True)
     ip = container_ip(iid)
     if ip:
@@ -2245,6 +2540,10 @@ def stop_instance(iid):
     rc, out, err = sh(daemon_for(cname) + ["stop", "-t", "5", cname], timeout=45)
     if rc != 0:
         raise RuntimeError("docker stop failed: " + (err or out)[-300:])
+    with _IPV6_LOCK:
+        addr = _IPV6.get(iid)
+    if addr:
+        remove_instance_ipv6(iid, address=addr, drop_state=False)
     sync_port_rules(force=True)  # close forwarded ports while the instance is stopped
     return docker_status(cname)
 
@@ -2259,6 +2558,7 @@ def restart_instance(iid, bandwidth=10):
     if rc != 0:
         raise RuntimeError("docker restart failed: " + (err or out)[-300:])
     apply_tc(cname, bandwidth)
+    apply_instance_ipv6(iid)
     sync_port_rules(force=True)
     ip = container_ip(iid)
     if ip:
@@ -2274,6 +2574,10 @@ def delete_instance(iid):
         if rc != 0:
             raise RuntimeError("docker rm failed: " + (err or out)[-300:])
     remove_nginx_conf(iid)
+    try:
+        remove_instance_ipv6(iid)
+    except Exception:
+        pass
     try:
         _purge_archives_for_instance(iid)
     except Exception:
@@ -2871,6 +3175,9 @@ class Handler(BaseHTTPRequestHandler):
             if not ID_RE.match(iid):
                 return self._send(400, {"error": "invalid id"})
             return self._send(200, docker_status(container_name(iid)))
+        if p == "/ipv6":
+            with _IPV6_LOCK:
+                return self._send(200, {"ok": True, "prefix": IPV6_PREFIX_STR, "assignments": dict(_IPV6)})
         if p == "/used-ports":
             busy = sorted(x for x in host_busy_ports()
                           if (SSH_PORT_MIN <= x <= SSH_PORT_MAX) or (HTTP_PORT_MIN <= x <= HTTP_PORT_MAX))
@@ -2986,6 +3293,20 @@ class Handler(BaseHTTPRequestHandler):
                 if t is None:
                     return self._send(404, {"error": "instance not found"})
                 return self._send(200, {"ok": True, "traffic": t})
+            if p == "/ipv6/sync":
+                body = self._body()
+                assignments = body.get("assignments") if isinstance(body.get("assignments"), dict) else {}
+                return self._send(200, sync_ipv6_assignments(assignments))
+            m = re.match(r"^/instances/([a-z0-9]+)/ipv6$", p)
+            if m:
+                iid = m.group(1)
+                if not ID_RE.match(iid):
+                    return self._send(400, {"error": "invalid id"})
+                body = self._body()
+                res = set_instance_ipv6(iid, body.get("address"))
+                if res is None:
+                    return self._send(404, {"error": "instance not found"})
+                return self._send(200, res)
             m = re.match(r"^/instances/([a-z0-9]+)/domains$", p)
             if m:
                 iid = m.group(1)
@@ -3160,10 +3481,15 @@ def main():
     load_ports_state()
     load_ubuntu_tools_state()
     load_storage_state()
+    load_ipv6_state()
     try:
         sync_port_rules(force=True)
     except Exception as e:  # noqa
         sys.stderr.write("ports initial sync failed: %s\n" % e)
+    try:
+        reconcile_ipv6_all()
+    except Exception as e:  # noqa
+        sys.stderr.write("ipv6 initial reconcile failed: %s\n" % e)
     threading.Thread(target=monitor_loop, name="traffic-monitor", daemon=True).start()
     srv = ThreadingHTTPServer((LISTEN, PORT), Handler)
     srv.daemon_threads = True
