@@ -48,6 +48,8 @@ for P in "${PREFIXES[@]}"; do
 done
 
 # mangle MSS clamp for tunnel traffic
-ip6tables -t mangle -C FORWARD -o oc6 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1140 2>/dev/null || \
-  ip6tables -t mangle -I FORWARD 1 -o oc6 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1140
+for dir in "-o oc6" "-i oc6" "-o he6" "-i he6"; do
+  ip6tables -t mangle -C FORWARD $dir -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1140 2>/dev/null || \
+    ip6tables -t mangle -I FORWARD 1 $dir -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1140
+done
 echo "opencard-cloud-ipv6-relay rules ensured for prefixes: ${PREFIXES[*]}"
