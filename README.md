@@ -1,6 +1,6 @@
 # OpenCard Web Cloud
 
-[OpenCard Web Cloud](https://cloud.opencard.uk) is a free, tiny cloud for small projects: each person gets one Nano Alpine Linux container with SSH, a web console, an HTTPS endpoint, a dedicated public IPv6 address, and optional TCP/UDP port forwarding.
+[OpenCard Web Cloud](https://cloud.opencard.uk) is a free, tiny cloud for small projects: each person gets one Nano Alpine Linux container with SSH, a web console, an HTTPS endpoint, a dedicated public IPv6 address, and optional TCP/UDP port forwarding. Since Jan 2, 2027 the same console also brings together the wider [OpenCard ecosystem](#opencard-ecosystem-live-since-jan-2-2027).
 
 ## Nano · Always Free
 
@@ -26,6 +26,19 @@
 - **ubuntu-to-alpine** — optional one-click install of a Ubuntu/Debian command shim: `apt`, `apt-get`, `dpkg`, `systemctl`, `service`, `ufw`, `useradd`, and more are translated to Alpine commands. Source: https://github.com/opencard-memory/ubuntu-to-alpine
 - **Accounts** — OpenCard One account with email verification only; no card required. No names, phone numbers, addresses, or payment details are collected.
 
+## OpenCard ecosystem (live since Jan 2, 2027)
+
+- **nano Plus v2** — a shared pool of 1 GB RAM · 1 CPU · 10 Mbps · 5 GB disk (5 GB always included) for up to 10 people. Every member gets their own isolated Alpine container with real `root`, `apk` and a dedicated IPv6 address; a new pool opens automatically every 10 members.
+- **OWC DB** — one managed database per account, 100 MB free: pick one of SQLite, Relational SQL, NoSQL or KV. SQLite, Relational SQL and NoSQL are live; KV is in progress.
+- **OWC S3 bucket** — https://s3.opencard.uk — 10 GB free object storage per account (up to 3 buckets, drag-and-drop upload, signed download links, SHA-256 checksums).
+- **Web Host & Backend only** — https://cloud.opencard.uk/hosting/ — deploy a site from a ZIP with one-click rollback, or a backend app with write-only environment variables and on-demand wake.
+- **Cloud Education** — https://edu.opencard.uk — a free learning sandbox with `--network none` isolation (no network interface, read-only root, 15-minute sessions): 4 tracks and 17 interactive missions (Web Learn 4, Linux Learn 5, Network Learn 4, Security Learn 4) with hints, example fill and auto-grading, plus a separate Classroom mode. Challenge Mode is in progress.
+- **OpenCard Mail** — https://mail.opencard.uk — one `@mail.opencard.uk` address (personal) and one `@agent.opencard.uk` address (AI agent with an MCP endpoint) per user.
+- **OWC Games** — https://games.opencard.uk — an indie game store and Developer portal: browser play, Windows / Ubuntu `.deb` / Arch `PKGBUILD` desktop packaging and an Android TV launcher source; purchases use credits earned through Buy Me a Coffee donations.
+- **Support & Dev Tiers** — https://www.opencard.uk/tiers — transparent Team · Enterprise · Cloud Education tracks. No phone support, no 24/7 promise, no standard SLA.
+
+Everything is Always Free; the only funding is Buy Me a Coffee donations. OpenCard is a solo, student-run project — no SLA and no certifications. On Jan 2, 2027 the KR-Southeast region showed 37 of 100 instance slots in use.
+
 ## How it works
 
 1. The dashboard is a static site on Cloudflare Pages.
@@ -46,6 +59,11 @@
 ## Links
 
 - Service: https://cloud.opencard.uk
+- Cloud Education: https://edu.opencard.uk
+- OpenCard Mail: https://mail.opencard.uk
+- OWC S3 bucket: https://s3.opencard.uk
+- OWC Games: https://games.opencard.uk
+- Support & Dev Tiers: https://www.opencard.uk/tiers
 - OpenCard: https://www.opencard.uk
 - Terms and privacy policy: https://cloud.opencard.uk
 - Support: cloud@opencard.uk
