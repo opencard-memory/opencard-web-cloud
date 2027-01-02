@@ -116,8 +116,22 @@ TRAFFIC_CONN_SUSPEND = max(1, int(os.environ.get("AGENT_TRAFFIC_CONN_SUSPEND", "
 TRAFFIC_CONN_WARN_STREAK = max(1, int(os.environ.get("AGENT_TRAFFIC_CONN_WARN_STREAK", "2")))
 TRAFFIC_CONN_SUSPEND_STREAK = max(1, int(os.environ.get("AGENT_TRAFFIC_CONN_SUSPEND_STREAK", "3")))
 TRAFFIC_STREAK_KEYS = ("cpu", "net", "conn", "tx", "relay")
-# Flags that mean bandwidth/relay abuse (mapped to abuse_bandwidth by dc01 cloud-enforcement.js).
+# Flags that mean bandwidth/relay abuse (mapped to abuse_bandwidth by control-plane enforcement).
 BANDWIDTH_FLAGS = ("tx_sustained", "relay_bidir", "hourly_traffic", "net_sustained")
+# Approved standalone "nano VPN/Proxy" instance: planSlug 'nano-vpn-proxy', 5 Mbps cap and
+# proxy/bandwidth auto-suspend exemption (control-plane contract: POST /instances/:id/bandwidth).
+VPN_PROXY_PLAN_SLUG = "nano-vpn-proxy"
+VPN_PROXY_BANDWIDTH_MBPS = 5
+DEFAULT_BANDWIDTH_MBPS = 10
+BANDWIDTH_MIN_MBPS, BANDWIDTH_MAX_MBPS = 1, 100
+BANDWIDTH_STATE_FILE = os.environ.get("AGENT_BANDWIDTH_STATE_FILE", "/opt/opencard-cloud-agent/bandwidth-state.json")
+# Suspend flags that are audit-only (container keeps running) on an exempt VPN/Proxy instance.
+VPN_PROXY_EXEMPT_SUSPEND_FLAGS = frozenset(
+    ("abuse_proxy", "abuse_proxy_process", "abuse_proxy_hash", "abuse_bandwidth") + tuple(BANDWIDTH_FLAGS)
+)
+_BANDWIDTH_LOCK = threading.RLock()
+_BANDWIDTH_STATE = {}
+_BANDWIDTH_STATE_LOADED = False
 SUSPEND_MSG = "트래픽·이용 정책 위반(악용 의심)으로 자동 중지된 인스턴스예요. 이의가 있으면 flags@opencard.uk 로 문의해 주세요."
 # Proxy/VPN/tunnel engine process basenames detected from `docker top` on the host.
 # Intentionally EXACT names only: normal web/app/tunnel tools such as cloudflared, nginx,
@@ -458,6 +472,8 @@ def _normalize_traffic(e):
         e["listeningPortsAt"] = None
     if not isinstance(e.get("sensitivePorts"), list):
         e["sensitivePorts"] = []
+    if not isinstance(e.get("vpnProxyExempt"), bool):
+        e["vpnProxyExempt"] = False
     return e
 
 
@@ -467,7 +483,7 @@ def _default_traffic():
         "updatedAt": iso_now(), "rxBytes": None, "txBytes": None, "rxMbps": 0.0, "txMbps": 0.0,
         "connections": 0, "cpuPct": None, "cpuQuotaPct": None, "memBytes": None, "samples": 0,
         "proxyProcesses": [], "proxyHashMatches": [], "hourRxBytes": 0, "hourTxBytes": 0, "window": [],
-        "listeningPorts": [], "listeningPortsAt": None, "sensitivePorts": [],
+        "listeningPorts": [], "listeningPortsAt": None, "sensitivePorts": [], "vpnProxyExempt": False,
         "streaks": _default_streaks(), "_ts": None,
     }
 
@@ -491,7 +507,7 @@ def traffic_public(iid):
             "status", "reason", "flags", "suspendedAt", "warningAt", "updatedAt",
             "rxBytes", "txBytes", "rxMbps", "txMbps", "connections", "cpuPct",
             "cpuQuotaPct", "memBytes", "samples", "proxyProcesses", "proxyHashMatches",
-            "hourRxBytes", "hourTxBytes", "sensitivePorts")}
+            "hourRxBytes", "hourTxBytes", "sensitivePorts", "vpnProxyExempt")}
 
 
 def traffic_status(iid):
@@ -501,7 +517,10 @@ def traffic_status(iid):
 
 
 def is_traffic_suspended(iid):
-    return traffic_status(iid) == "suspended"
+    """True only for a hard suspension; an exempt VPN/Proxy audit hit keeps the container running."""
+    with _TRAFFIC_LOCK:
+        e = _TRAFFIC.get(iid) or {}
+        return e.get("status") == "suspended" and e.get("vpnProxyExempt") is not True
 
 
 def load_traffic_state():
@@ -1076,6 +1095,7 @@ def apply_traffic_verdict(e, suspend_flags, suspend_reasons, warn_flags, warn_re
         return None
     if suspend_flags:
         e["status"] = "suspended"
+        e["vpnProxyExempt"] = False
         e["flags"] = list(suspend_flags)
         e["reason"] = "; ".join(suspend_reasons)
         e["suspendedAt"] = now_iso
@@ -1084,6 +1104,7 @@ def apply_traffic_verdict(e, suspend_flags, suspend_reasons, warn_flags, warn_re
     if warn_flags:
         was = e.get("status")
         e["status"] = "warning"
+        e["vpnProxyExempt"] = False
         e["flags"] = list(warn_flags)
         e["reason"] = "; ".join(warn_reasons)
         if was != "warning":
@@ -1092,10 +1113,50 @@ def apply_traffic_verdict(e, suspend_flags, suspend_reasons, warn_flags, warn_re
         return None
     was_warn = e.get("status") == "warning"
     e["status"] = "normal"
+    e["vpnProxyExempt"] = False
     e["flags"] = []
     e["reason"] = ""
     e["warningAt"] = None
     return "recover" if was_warn else None
+
+
+def apply_exempt_traffic_verdict(e, suspend_flags, suspend_reasons, warn_flags, warn_reasons, now_iso):
+    """Audit-only verdict for an exempt nano VPN/Proxy instance.
+
+    Records the detected proxy/bandwidth signal in the public traffic report (status
+    'suspended' + vpnProxyExempt=true so the control plane logs vpn_proxy_monitored_hit and
+    keeps trafficStatus normal) without stopping the container or blocking start/restart.
+    A previously hard-suspended entry is never downgraded here.
+    """
+    if e.get("status") == "suspended" and e.get("vpnProxyExempt") is not True:
+        return None
+    was_exempt_suspended = e.get("status") == "suspended" and e.get("vpnProxyExempt") is True
+    if suspend_flags:
+        e["status"] = "suspended"
+        e["vpnProxyExempt"] = True
+        e["flags"] = list(suspend_flags)
+        e["reason"] = "; ".join(suspend_reasons)
+        e["suspendedAt"] = e.get("suspendedAt") or now_iso
+        e["warningAt"] = e.get("warningAt") or now_iso
+        return "exempt"
+    if warn_flags:
+        was = e.get("status")
+        e["status"] = "warning"
+        e["vpnProxyExempt"] = False
+        e["flags"] = list(warn_flags)
+        e["reason"] = "; ".join(warn_reasons)
+        if was != "warning":
+            e["warningAt"] = now_iso
+            return "warn"
+        return None
+    was_warn = e.get("status") == "warning"
+    e["status"] = "normal"
+    e["vpnProxyExempt"] = False
+    e["flags"] = []
+    e["reason"] = ""
+    e["suspendedAt"] = None
+    e["warningAt"] = None
+    return "recover" if (was_exempt_suspended or was_warn) else None
 
 
 def stop_container_for_abuse(cname):
@@ -1118,6 +1179,7 @@ def clear_traffic_flag(iid):
         e["flags"] = []
         e["suspendedAt"] = None
         e["warningAt"] = None
+        e["vpnProxyExempt"] = False
         e["proxyProcesses"] = []
         e["proxyHashMatches"] = []
         e["streaks"] = _default_streaks()
@@ -1171,9 +1233,11 @@ def monitor_once():
                     stats[p[0].strip()] = p[1:]
     now = time.time()
     now_iso = iso_now()
+    stopped_this_cycle = set()
     for iid, cname, _is_hdd in running:
         try:
             e = traffic_ensure(iid)
+            exempt = is_vpn_proxy_exempt(cname)
             # Host-kernel process check: `docker top` process names + SHA-256 of
             # /proc/<pid>/exe only (no container FS contents are read or stored).
             procs = container_processes(cname)
@@ -1264,10 +1328,25 @@ def monitor_once():
                 warn_reasons.extend(w_reasons)
             e["updatedAt"] = now_iso
 
-            act = apply_traffic_verdict(e, suspend_flags, suspend_reasons, warn_flags, warn_reasons, now_iso)
+            exempt_hit = bool(exempt and suspend_flags
+                              and all(f in VPN_PROXY_EXEMPT_SUSPEND_FLAGS for f in suspend_flags))
+            if exempt_hit:
+                act = apply_exempt_traffic_verdict(e, suspend_flags, suspend_reasons, warn_flags, warn_reasons, now_iso)
+            else:
+                # A prior audit-only exempt hit does not block a real violation (CPU, conn burst, ...).
+                if exempt and e.get("status") == "suspended" and e.get("vpnProxyExempt") is True:
+                    e["status"] = "normal"
+                    e["vpnProxyExempt"] = False
+                    e["flags"] = []
+                    e["reason"] = ""
+                    e["suspendedAt"] = None
+                act = apply_traffic_verdict(e, suspend_flags, suspend_reasons, warn_flags, warn_reasons, now_iso)
             if act == "suspend":
                 sys.stderr.write("[traffic] SUSPEND %s (%s): %s\n" % (iid, cname, e["reason"]))
                 stop_container_for_abuse(cname)
+                stopped_this_cycle.add(iid)
+            elif act == "exempt":
+                sys.stderr.write("[traffic] VPN-PROXY EXEMPT (monitored, container kept running) %s (%s): %s\n" % (iid, cname, e["reason"]))
             elif act == "warn":
                 sys.stderr.write("[traffic] WARNING %s (%s): %s\n" % (iid, cname, e["reason"]))
             elif act == "recover":
@@ -1277,7 +1356,7 @@ def monitor_once():
             traceback.print_exc()
     # keep suspended containers stopped even if something tried to start them
     for iid, c in containers.items():
-        if c["state"] == "running" and is_traffic_suspended(iid):
+        if c["state"] == "running" and iid not in stopped_this_cycle and is_traffic_suspended(iid):
             stop_container_for_abuse(c["name"])
     # stopped containers have no open ports inside their network namespace
     for iid, c in containers.items():
@@ -2313,6 +2392,7 @@ def docker_status(cname):
     res["trafficStatus"] = (t.get("status") if t else None) or "normal"
     res["trafficReason"] = (t.get("reason") if t else None) or None
     res["traffic"] = t
+    res["vpnProxyExempt"] = bool((t or {}).get("vpnProxyExempt"))
     if iid:
         with _TRAFFIC_LOCK:
             te = _TRAFFIC.get(iid) or {}
@@ -2524,11 +2604,14 @@ def create_instance(body):
         ipv6_addr = ""
 
     plan_slug = opencard_plan_slug(body)
+    if body.get("bandwidthMbps") is None and plan_slug == VPN_PROXY_PLAN_SLUG:
+        bandwidth = VPN_PROXY_BANDWIDTH_MBPS
     container_host = opencard_container_hostname(body)
     login_user = opencard_normalize_username(body.get("username") or name)
     cname = container_name(iid)
     if container_exists(cname):
         raise RuntimeError("container already exists")
+    _bw_state_delete(iid)
     if use_hdd:
         if not hdd_pool_ready():
             raise RuntimeError("HDD storage pool (docker-hdd) is not available")
@@ -2569,6 +2652,7 @@ def create_instance(body):
         "--label", f"opencard.cloud.hostname={container_host}",
         "--label", f"opencard.cloud.login_user={login_user}",
         "--label", f"opencard.cloud.plan_slug={plan_slug}",
+        "--label", f"opencard.cloud.bandwidth_mbps={bandwidth}",
         "-p", f"{ssh_port}:22",
         "-p", f"127.0.0.1:{http_port}:80",
         "-e", f"INSTANCE_NAME={name}",
@@ -2671,7 +2755,7 @@ def wait_web_ready(host, web_port, timeout=8.0):
     return False
 
 
-def start_instance(iid, bandwidth=10):
+def start_instance(iid, bandwidth=None):
     cname = container_name(iid)
     if not container_exists(cname):
         return None
@@ -2684,7 +2768,10 @@ def start_instance(iid, bandwidth=10):
         apply_container_hostname(iid)
     except Exception as e:  # noqa
         sys.stderr.write("[hostname] start %s failed: %s\n" % (iid, e))
-    apply_tc(cname, bandwidth)
+    bw = _coerce_bandwidth_mbps(bandwidth)
+    if bw is None:
+        bw = bandwidth_from_labels(cname)
+    apply_tc(cname, bw)
     apply_instance_ipv6(iid)
     sync_port_rules(force=True)
     ip = container_ip(iid)
@@ -2708,7 +2795,7 @@ def stop_instance(iid):
     return docker_status(cname)
 
 
-def restart_instance(iid, bandwidth=10):
+def restart_instance(iid, bandwidth=None):
     cname = container_name(iid)
     if not container_exists(cname):
         return None
@@ -2721,7 +2808,10 @@ def restart_instance(iid, bandwidth=10):
         apply_container_hostname(iid)
     except Exception as e:  # noqa
         sys.stderr.write("[hostname] restart %s failed: %s\n" % (iid, e))
-    apply_tc(cname, bandwidth)
+    bw = _coerce_bandwidth_mbps(bandwidth)
+    if bw is None:
+        bw = bandwidth_from_labels(cname)
+    apply_tc(cname, bw)
     apply_instance_ipv6(iid)
     sync_port_rules(force=True)
     ip = container_ip(iid)
@@ -2749,6 +2839,7 @@ def delete_instance(iid):
     with _TRAFFIC_LOCK:
         _TRAFFIC.pop(iid, None)
     save_traffic_state()
+    _bw_state_delete(iid)
     with _PORTS_LOCK:
         had_ports = bool(_PORTS.pop(iid, None))
         _WEB_PORTS.pop(iid, None)
@@ -3247,9 +3338,227 @@ def set_instance_ssh_keys(iid, keys):
     return {"ok": True, "count": len(cleaned), "keys": len(cleaned), "sshKeysInjected": len(cleaned)}
 
 
+def _coerce_bandwidth_mbps(value):
+    """Return an int Mbps in [1, 100], or None for invalid input (bools rejected)."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        v = value
+    elif isinstance(value, float):
+        if not value.is_integer():
+            return None
+        v = int(value)
+    elif isinstance(value, str):
+        s = value.strip()
+        if not re.match(r"^\d{1,3}$", s):
+            return None
+        v = int(s)
+    else:
+        return None
+    if BANDWIDTH_MIN_MBPS <= v <= BANDWIDTH_MAX_MBPS:
+        return v
+    return None
+
+
+def load_bandwidth_state():
+    """Load persisted per-instance bandwidth overrides/exemption metadata."""
+    global _BANDWIDTH_STATE_LOADED
+    with _BANDWIDTH_LOCK:
+        _BANDWIDTH_STATE.clear()
+        _BANDWIDTH_STATE_LOADED = True
+    try:
+        with open(BANDWIDTH_STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return
+    except Exception as e:  # noqa
+        sys.stderr.write("bandwidth state load failed: %s\n" % e)
+        return
+    insts = data.get("instances") if isinstance(data, dict) else None
+    if not isinstance(insts, dict):
+        insts = data if isinstance(data, dict) else {}
+    with _BANDWIDTH_LOCK:
+        for iid, rec in insts.items():
+            if not ID_RE.match(str(iid)):
+                continue
+            if isinstance(rec, dict):
+                e = {}
+                mbps = _coerce_bandwidth_mbps(rec.get("bandwidthMbps"))
+                if mbps is not None:
+                    e["bandwidthMbps"] = mbps
+                if isinstance(rec.get("vpnProxyApproved"), bool):
+                    e["vpnProxyApproved"] = rec["vpnProxyApproved"]
+                slug = rec.get("planSlug")
+                if isinstance(slug, str) and slug.strip():
+                    e["planSlug"] = re.sub(r"[^a-z0-9-]", "-", slug.strip().lower()).strip("-")[:32]
+                if rec.get("updatedAt"):
+                    e["updatedAt"] = rec["updatedAt"]
+                if e:
+                    _BANDWIDTH_STATE[str(iid)] = e
+            else:
+                mbps = _coerce_bandwidth_mbps(rec)
+                if mbps is not None:
+                    _BANDWIDTH_STATE[str(iid)] = {"bandwidthMbps": mbps}
+
+
+def save_bandwidth_state():
+    with _BANDWIDTH_LOCK:
+        data = {"version": 1, "instances": {k: dict(v) for k, v in _BANDWIDTH_STATE.items()}}
+    try:
+        d = os.path.dirname(BANDWIDTH_STATE_FILE)
+        if d and not os.path.isdir(d):
+            os.makedirs(d, exist_ok=True)
+        tmp = BANDWIDTH_STATE_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, BANDWIDTH_STATE_FILE)
+    except Exception as e:  # noqa
+        sys.stderr.write("bandwidth state save failed: %s\n" % e)
+
+
+def _bw_ensure_loaded():
+    if not _BANDWIDTH_STATE_LOADED:
+        load_bandwidth_state()
+
+
+def _bw_state_get(iid):
+    _bw_ensure_loaded()
+    with _BANDWIDTH_LOCK:
+        rec = _BANDWIDTH_STATE.get(str(iid or ""))
+        return dict(rec) if isinstance(rec, dict) else {}
+
+
+def _bw_state_delete(iid):
+    _bw_ensure_loaded()
+    with _BANDWIDTH_LOCK:
+        existed = str(iid or "") in _BANDWIDTH_STATE
+        if existed:
+            _BANDWIDTH_STATE.pop(str(iid), None)
+    if existed:
+        save_bandwidth_state()
+    return existed
+
+
+def _bw_state_update(iid, mbps, vpn_proxy_approved=None, plan_slug=None):
+    _bw_ensure_loaded()
+    with _BANDWIDTH_LOCK:
+        rec = dict(_BANDWIDTH_STATE.get(str(iid)) or {})
+        rec["bandwidthMbps"] = int(mbps)
+        if isinstance(vpn_proxy_approved, bool):
+            rec["vpnProxyApproved"] = vpn_proxy_approved
+            rec["planSlug"] = VPN_PROXY_PLAN_SLUG if vpn_proxy_approved else "nano"
+        elif isinstance(plan_slug, str) and plan_slug.strip():
+            rec["planSlug"] = re.sub(r"[^a-z0-9-]", "-", plan_slug.strip().lower()).strip("-")[:32]
+        rec["updatedAt"] = iso_now()
+        _BANDWIDTH_STATE[str(iid)] = rec
+    save_bandwidth_state()
+    return dict(rec)
+
+
+def container_labels(cname):
+    """Return the container's Docker labels dict (empty on any error)."""
+    rc, out, _ = sh(daemon_for(cname) + ["inspect", "-f", "{{json .Config.Labels}}", cname], timeout=10)
+    if rc != 0 or not out:
+        return {}
+    for ln in str(out).splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            labels = json.loads(ln)
+        except Exception:
+            continue
+        if isinstance(labels, dict):
+            return labels
+    return {}
+
+
 def bandwidth_from_labels(cname):
-    st = docker_status(cname)
-    return 10
+    """Resolve the instance bandwidth cap in Mbps.
+
+    Precedence: persisted per-instance override (POST /instances/:id/bandwidth) >
+    explicit opencard.cloud.bandwidth_mbps label > plan default (nano-vpn-proxy = 5,
+    every other plan including plain nano = 10).
+    """
+    labels = container_labels(cname)
+    iid = str(labels.get("opencard.cloud.instance") or "").strip()
+    if not iid and cname and str(cname).startswith("oc-"):
+        iid = str(cname)[3:]
+    rec = _bw_state_get(iid) if iid else {}
+    v = _coerce_bandwidth_mbps(rec.get("bandwidthMbps"))
+    if v is not None:
+        return v
+    v = _coerce_bandwidth_mbps(labels.get("opencard.cloud.bandwidth_mbps"))
+    if v is not None:
+        return v
+    slug = str(labels.get("opencard.cloud.plan_slug") or "").strip().lower()
+    if slug == VPN_PROXY_PLAN_SLUG:
+        return VPN_PROXY_BANDWIDTH_MBPS
+    if (rec.get("vpnProxyApproved") is True
+            and str(rec.get("planSlug") or "").strip().lower() == VPN_PROXY_PLAN_SLUG):
+        return VPN_PROXY_BANDWIDTH_MBPS
+    return DEFAULT_BANDWIDTH_MBPS
+
+
+def is_vpn_proxy_exempt(cname):
+    """True only for an approved standalone nano VPN/Proxy instance.
+
+    Sources (aligned with the control-plane contract):
+      - container label opencard.cloud.plan_slug=nano-vpn-proxy, or
+      - persisted explicit approval metadata from POST /instances/:id/bandwidth
+        (planSlug=nano-vpn-proxy, vpnProxyApproved=true) for linked instances whose
+        original label is 'nano'.
+    An explicit revocation (vpnProxyApproved=false) always disables the exemption.
+    """
+    labels = container_labels(cname)
+    iid = str(labels.get("opencard.cloud.instance") or "").strip()
+    if not iid and cname and str(cname).startswith("oc-"):
+        iid = str(cname)[3:]
+    rec = _bw_state_get(iid) if iid else {}
+    if rec.get("vpnProxyApproved") is False:
+        return False
+    if str(labels.get("opencard.cloud.plan_slug") or "").strip().lower() == VPN_PROXY_PLAN_SLUG:
+        return True
+    if (rec.get("vpnProxyApproved") is True
+            and str(rec.get("planSlug") or "").strip().lower() == VPN_PROXY_PLAN_SLUG):
+        return True
+    return False
+
+
+def set_instance_bandwidth(iid, bandwidth_mbps, vpn_proxy_approved=None, plan_slug=None):
+    """Apply and persist a bandwidth change for one instance (control-plane hook).
+
+    Returns None when the instance does not exist; raises ValueError on an invalid value.
+    """
+    mbps = _coerce_bandwidth_mbps(bandwidth_mbps)
+    if mbps is None:
+        raise ValueError("bandwidthMbps must be an integer between %d and %d" % (BANDWIDTH_MIN_MBPS, BANDWIDTH_MAX_MBPS))
+    cname = container_name(iid)
+    if not container_exists(cname):
+        return None
+    running = bool(container_is_running(iid))
+    rec = _bw_state_update(iid, mbps, vpn_proxy_approved=vpn_proxy_approved, plan_slug=plan_slug)
+    res = {
+        "ok": True, "id": iid, "bandwidthMbps": mbps,
+        "running": running, "applied": True, "pending": not running,
+        "vpnProxyExempt": bool(is_vpn_proxy_exempt(cname)),
+        "vpnProxyApproved": rec.get("vpnProxyApproved") if isinstance(rec.get("vpnProxyApproved"), bool) else None,
+        "planSlug": rec.get("planSlug") or None,
+    }
+    if running:
+        tc_res = apply_tc(cname, mbps)
+        res["tc"] = tc_res
+        if not tc_res.get("applied"):
+            res["applied"] = False
+            errs = tc_res.get("errors")
+            res["error"] = ((errs[0] if isinstance(errs, list) and errs else "") or tc_res.get("error") or "tc apply failed")
+            if isinstance(errs, list) and errs:
+                res["errors"] = errs
+    return res
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -3444,6 +3753,22 @@ class Handler(BaseHTTPRequestHandler):
                 if st is None:
                     return self._send(404, {"error": "instance not found"})
                 return self._send(200, st)
+            m = re.match(r"^/instances/([a-z0-9]+)/bandwidth$", p)
+            if m:
+                iid = m.group(1)
+                if not ID_RE.match(iid):
+                    return self._send(400, {"error": "invalid id"})
+                body = self._body()
+                res = set_instance_bandwidth(
+                    iid, body.get("bandwidthMbps"),
+                    vpn_proxy_approved=body.get("vpnProxyApproved"),
+                    plan_slug=body.get("planSlug"),
+                )
+                if res is None:
+                    return self._send(404, {"error": "instance not found"})
+                sys.stderr.write("[bandwidth] %s -> %sMbps applied=%s pending=%s exempt=%s\n" % (
+                    iid, res.get("bandwidthMbps"), res.get("applied"), res.get("pending"), res.get("vpnProxyExempt")))
+                return self._send(200, res)
             m = re.match(r"^/instances/([a-z0-9]+)/archive$", p)
             if m:
                 iid = m.group(1)
@@ -3653,6 +3978,7 @@ def main():
     except Exception as e:  # noqa
         sys.stderr.write("network ensure failed: %s\n" % e)
     load_traffic_state()
+    load_bandwidth_state()
     load_proxy_hash_db(force=True)
     load_ports_state()
     load_ubuntu_tools_state()
